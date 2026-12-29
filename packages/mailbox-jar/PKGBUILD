@@ -1,0 +1,25 @@
+pkgname="carbonio-mailbox-jar"
+pkgver="4.42.3"
+pkgrel="1"
+pkgdesc="Carbonio Mailbox Jars"
+arch=('any')
+maintainer="Zextras <packages@zextras.com>"
+copyright=(
+  "2022-2024, Zextras <https://www.zextras.com>"
+)
+license=(
+  "GPL-2.0-only"
+)
+url="https://github.com/zextras"
+section="mail"
+priority="optional"
+
+package() {
+  cd "${repodir}"
+
+  install -D store/target/zm-store.jar \
+    "${pkgdir}/opt/zextras/mailbox/jars/mailbox.jar"
+
+  install -D store/target/dependencies/*.jar \
+    "${pkgdir}/opt/zextras/mailbox/jars/"
+}

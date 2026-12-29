@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.service.admin;
+
+import com.zextras.carbonio.files.sdk.FilesInternalClient;
+import com.zextras.mailbox.account.usecase.DeleteUserUseCase;
+import com.zextras.mailbox.acl.AclService;
+import com.zimbra.common.localconfig.LC;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.AdminConstants;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.util.StringUtil;
+import com.zimbra.common.util.ZimbraLog;
+import com.zimbra.cs.account.Domain;
+import com.zimbra.cs.account.Provisioning;
+import com.zimbra.cs.account.Server;
+import com.zimbra.cs.mailbox.Mailbox;
+import com.zimbra.cs.mailbox.MailboxManager;
+import com.zimbra.cs.rmgmt.RemoteCertbot;
+import com.zimbra.cs.rmgmt.RemoteManager;
+import com.zimbra.soap.DocumentDispatcher;
+import com.zimbra.soap.DocumentService;
+import io.vavr.Function2;
+import io.vavr.control.Try;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * @zm-service-description The Admin Service includes commands for server, account and mailbox
+ *     administration.
+ * @since May 26, 2004
+ */
+public class AdminService implements DocumentService {
+
+  protected Function<Server, RemoteManager> getRemoteManagerProvider() {
+    return (Server server) -> {
+			try {
+				return RemoteManager.getRemoteManager(server);
+			} catch (ServiceException e) {
+				throw new RuntimeException(e);
+			}
+		};
+  }
+  private Supplier<Try<RemoteCertbot>> getCertBotSupplier() {
+    return () -> Try.of(() -> new RemoteCertbot.RemoteCertbotProvider(Provisioning.getInstance(), getRemoteManagerProvider()).getRemoteCertbot());
+  }
+
+  private Function2<Mailbox, Domain, CertificateNotificationManager> getNotificationManagerSupplier() {
+    return CertificateNotificationManager::getCertificateNotificationManager;
+  }
+
+  @Override
+  public void registerHandlers(DocumentDispatcher dispatcher) throws ServiceException {
+    dispatcher.registerHandler(AdminConstants.PING_REQUEST, new Ping());
+    dispatcher.registerHandler(AdminConstants.CHECK_HEALTH_REQUEST, new CheckHealth());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_LOCALES_REQUEST, new GetAllLocales());
+
+    dispatcher.registerHandler(AdminConstants.AUTH_REQUEST, new Auth());
+    dispatcher.registerHandler(AdminConstants.CREATE_ACCOUNT_REQUEST, new CreateAccount());
+    dispatcher.registerHandler(
+        AdminConstants.CREATE_GAL_SYNC_ACCOUNT_REQUEST, new CreateGalSyncAccount());
+    dispatcher.registerHandler(
+        AdminConstants.ADD_GAL_SYNC_DATASOURCE_REQUEST, new AddGalSyncDataSource());
+    dispatcher.registerHandler(AdminConstants.DELEGATE_AUTH_REQUEST, new DelegateAuth());
+    dispatcher.registerHandler(
+        AdminConstants.DELETE_GAL_SYNC_ACCOUNT_REQUEST, new DeleteGalSyncAccount());
+    dispatcher.registerHandler(AdminConstants.GET_ACCOUNT_REQUEST, new GetAccount());
+    dispatcher.registerHandler(AdminConstants.GET_ACCOUNT_INFO_REQUEST, new GetAccountInfo());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_ACCOUNTS_REQUEST, new GetAllAccounts());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ALL_ADMIN_ACCOUNTS_REQUEST, new GetAllAdminAccounts());
+    dispatcher.registerHandler(AdminConstants.MODIFY_ACCOUNT_REQUEST, new ModifyAccount());
+
+    DeleteUserUseCase deleteUserUseCase =
+        new DeleteUserUseCase(
+                Provisioning.getInstance(),
+                MailboxManager.getInstance(),
+                new AclService(MailboxManager.getInstance(), Provisioning.getInstance()),
+                ZimbraLog.security);
+
+    dispatcher.registerHandler(
+        AdminConstants.DELETE_ACCOUNT_REQUEST,
+        new DeleteAccount(deleteUserUseCase, getFilesClient()));
+
+    dispatcher.registerHandler(AdminConstants.SET_PASSWORD_REQUEST, new SetPassword());
+    dispatcher.registerHandler(
+        AdminConstants.CHECK_PASSWORD_STRENGTH_REQUEST, new CheckPasswordStrength());
+    dispatcher.registerHandler(AdminConstants.ADD_ACCOUNT_ALIAS_REQUEST, new AddAccountAlias());
+    dispatcher.registerHandler(
+        AdminConstants.REMOVE_ACCOUNT_ALIAS_REQUEST, new RemoveAccountAlias());
+    dispatcher.registerHandler(AdminConstants.SEARCH_ACCOUNTS_REQUEST, new SearchAccounts());
+    dispatcher.registerHandler(AdminConstants.RENAME_ACCOUNT_REQUEST, new RenameAccount());
+    dispatcher.registerHandler(
+        AdminConstants.CHANGE_PRIMARY_EMAIL_REQUEST, new ChangePrimaryEmail());
+
+    dispatcher.registerHandler(
+        AdminConstants.RESET_ACCOUNT_PASSWORD_REQUEST, new ResetAccountPassword());
+
+    dispatcher.registerHandler(AdminConstants.SEARCH_DIRECTORY_REQUEST, new SearchDirectory());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ACCOUNT_MEMBERSHIP_REQUEST, new GetAccountMembership());
+
+    // certbot
+    dispatcher.registerHandler(AdminConstants.ISSUE_CERT_REQUEST, new IssueCert(getCertBotSupplier(), getNotificationManagerSupplier()));
+
+    // domain
+    dispatcher.registerHandler(AdminConstants.CREATE_DOMAIN_REQUEST, new CreateDomain());
+    dispatcher.registerHandler(AdminConstants.GET_DOMAIN_REQUEST, new GetDomain());
+    dispatcher.registerHandler(AdminConstants.GET_DOMAIN_INFO_REQUEST, new GetDomainInfo());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_DOMAINS_REQUEST, new GetAllDomains());
+    dispatcher.registerHandler(AdminConstants.MODIFY_DOMAIN_REQUEST, new ModifyDomain());
+    dispatcher.registerHandler(AdminConstants.DELETE_DOMAIN_REQUEST, new DeleteDomain());
+
+    dispatcher.registerHandler(AdminConstants.CREATE_COS_REQUEST, new CreateCos());
+    dispatcher.registerHandler(AdminConstants.COPY_COS_REQUEST, new CopyCos());
+    dispatcher.registerHandler(AdminConstants.GET_COS_REQUEST, new GetCos());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_COS_REQUEST, new GetAllCos());
+    dispatcher.registerHandler(AdminConstants.MODIFY_COS_REQUEST, new ModifyCos());
+    dispatcher.registerHandler(AdminConstants.DELETE_COS_REQUEST, new DeleteCos());
+    dispatcher.registerHandler(AdminConstants.RENAME_COS_REQUEST, new RenameCos());
+
+    dispatcher.registerHandler(AdminConstants.CREATE_SERVER_REQUEST, new CreateServer());
+    dispatcher.registerHandler(AdminConstants.GET_SERVER_REQUEST, new GetServer());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_SERVERS_REQUEST, new GetAllServers());
+    dispatcher.registerHandler(AdminConstants.MODIFY_SERVER_REQUEST, new ModifyServer());
+    dispatcher.registerHandler(AdminConstants.DELETE_SERVER_REQUEST, new DeleteServer());
+
+    dispatcher.registerHandler(AdminConstants.GET_CONFIG_REQUEST, new GetConfig());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_CONFIG_REQUEST, new GetAllConfig());
+    dispatcher.registerHandler(AdminConstants.MODIFY_CONFIG_REQUEST, new ModifyConfig());
+
+    dispatcher.registerHandler(AdminConstants.GET_SERVICE_STATUS_REQUEST, new GetServiceStatus());
+
+    dispatcher.registerHandler(AdminConstants.PURGE_MESSAGES_REQUEST, new PurgeMessages());
+    dispatcher.registerHandler(AdminConstants.DELETE_MAILBOX_REQUEST, new DeleteMailbox());
+    dispatcher.registerHandler(AdminConstants.GET_MAILBOX_REQUEST, new GetMailbox());
+
+    dispatcher.registerHandler(AdminConstants.CHECK_AUTH_CONFIG_REQUEST, new CheckAuthConfig());
+    dispatcher.registerHandler(AdminConstants.CHECK_GAL_CONFIG_REQUEST, new CheckGalConfig());
+    dispatcher.registerHandler(AdminConstants.CREATE_VOLUME_REQUEST, new CreateVolume());
+    dispatcher.registerHandler(AdminConstants.GET_VOLUME_REQUEST, new GetVolume());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_VOLUMES_REQUEST, new GetAllVolumes());
+    dispatcher.registerHandler(AdminConstants.MODIFY_VOLUME_REQUEST, new ModifyVolume());
+    dispatcher.registerHandler(AdminConstants.DELETE_VOLUME_REQUEST, new DeleteVolume());
+    dispatcher.registerHandler(AdminConstants.GET_CURRENT_VOLUMES_REQUEST, new GetCurrentVolumes());
+    dispatcher.registerHandler(AdminConstants.SET_CURRENT_VOLUME_REQUEST, new SetCurrentVolume());
+    dispatcher.registerHandler(
+        AdminConstants.CHECK_BLOB_CONSISTENCY_REQUEST, new CheckBlobConsistency());
+    dispatcher.registerHandler(
+        AdminConstants.EXPORT_AND_DELETE_ITEMS_REQUEST, new ExportAndDeleteItems());
+    dispatcher.registerHandler(AdminConstants.DEDUPE_BLOBS_REQUEST, new DedupeBlobs());
+
+    dispatcher.registerHandler(
+        AdminConstants.CREATE_DISTRIBUTION_LIST_REQUEST, new CreateDistributionList());
+    dispatcher.registerHandler(
+        AdminConstants.GET_DISTRIBUTION_LIST_REQUEST, new GetDistributionList());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ALL_DISTRIBUTION_LISTS_REQUEST, new GetAllDistributionLists());
+    dispatcher.registerHandler(
+        AdminConstants.ADD_DISTRIBUTION_LIST_MEMBER_REQUEST, new AddDistributionListMember());
+    dispatcher.registerHandler(
+        AdminConstants.REMOVE_DISTRIBUTION_LIST_MEMBER_REQUEST, new RemoveDistributionListMember());
+    dispatcher.registerHandler(
+        AdminConstants.MODIFY_DISTRIBUTION_LIST_REQUEST, new ModifyDistributionList());
+    dispatcher.registerHandler(
+        AdminConstants.DELETE_DISTRIBUTION_LIST_REQUEST, new DeleteDistributionList());
+    dispatcher.registerHandler(
+        AdminConstants.ADD_DISTRIBUTION_LIST_ALIAS_REQUEST, new AddDistributionListAlias());
+    dispatcher.registerHandler(
+        AdminConstants.REMOVE_DISTRIBUTION_LIST_ALIAS_REQUEST, new RemoveDistributionListAlias());
+    dispatcher.registerHandler(
+        AdminConstants.RENAME_DISTRIBUTION_LIST_REQUEST, new RenameDistributionList());
+    dispatcher.registerHandler(
+        AdminConstants.GET_DISTRIBUTION_LIST_MEMBERSHIP_REQUEST,
+        new GetDistributionListMembership());
+
+    dispatcher.registerHandler(AdminConstants.AUTO_PROV_ACCOUNT_REQUEST, new AutoProvAccount());
+    dispatcher.registerHandler(
+        AdminConstants.AUTO_PROV_TASK_CONTROL_REQUEST, new AutoProvTaskControl());
+    dispatcher.registerHandler(
+        AdminConstants.SEARCH_AUTO_PROV_DIRECTORY_REQUEST, new SearchAutoProvDirectory());
+
+    dispatcher.registerHandler(AdminConstants.GET_VERSION_INFO_REQUEST, new GetVersionInfo());
+    dispatcher.registerHandler(AdminConstants.GET_ATTRIBUTE_INFO_REQUEST, new GetAttributeInfo());
+
+    dispatcher.registerHandler(AdminConstants.REINDEX_REQUEST, new ReIndex());
+    dispatcher.registerHandler(AdminConstants.COMPACT_INDEX_REQUEST, new CompactIndex());
+    dispatcher.registerHandler(AdminConstants.GET_INDEX_STATS_REQUEST, new GetIndexStats());
+    dispatcher.registerHandler(AdminConstants.VERIFY_INDEX_REQUEST, new VerifyIndex());
+    dispatcher.registerHandler(
+        AdminConstants.RECALCULATE_MAILBOX_COUNTS_REQUEST, new RecalculateMailboxCounts());
+
+    dispatcher.registerHandler(AdminConstants.DUMP_SESSIONS_REQUEST, new DumpSessions());
+    dispatcher.registerHandler(AdminConstants.GET_SESSIONS_REQUEST, new GetSessions());
+
+    // calendar resources
+    dispatcher.registerHandler(
+        AdminConstants.CREATE_CALENDAR_RESOURCE_REQUEST, new CreateCalendarResource());
+    dispatcher.registerHandler(
+        AdminConstants.DELETE_CALENDAR_RESOURCE_REQUEST, new DeleteCalendarResource());
+    dispatcher.registerHandler(
+        AdminConstants.MODIFY_CALENDAR_RESOURCE_REQUEST, new ModifyCalendarResource());
+    dispatcher.registerHandler(
+        AdminConstants.RENAME_CALENDAR_RESOURCE_REQUEST, new RenameCalendarResource());
+    dispatcher.registerHandler(
+        AdminConstants.GET_CALENDAR_RESOURCE_REQUEST, new GetCalendarResource());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ALL_CALENDAR_RESOURCES_REQUEST, new GetAllCalendarResources());
+    dispatcher.registerHandler(
+        AdminConstants.SEARCH_CALENDAR_RESOURCES_REQUEST, new SearchCalendarResources());
+    // QUOTA and mailbox data
+    dispatcher.registerHandler(AdminConstants.GET_QUOTA_USAGE_REQUEST, new GetQuotaUsage());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_MAILBOXES_REQUEST, new GetAllMailboxes());
+    dispatcher.registerHandler(AdminConstants.GET_MAILBOX_STATS_REQUEST, new GetMailboxStats());
+
+    // Mail queue management
+    dispatcher.registerHandler(AdminConstants.GET_MAIL_QUEUE_INFO_REQUEST, new GetMailQueueInfo());
+    dispatcher.registerHandler(AdminConstants.GET_MAIL_QUEUE_REQUEST, new GetMailQueue());
+    dispatcher.registerHandler(AdminConstants.MAIL_QUEUE_ACTION_REQUEST, new MailQueueAction());
+    dispatcher.registerHandler(AdminConstants.MAIL_QUEUE_FLUSH_REQUEST, new MailQueueFlush());
+
+    dispatcher.registerHandler(AdminConstants.AUTO_COMPLETE_GAL_REQUEST, new AutoCompleteGal());
+    dispatcher.registerHandler(AdminConstants.SEARCH_GAL_REQUEST, new SearchGal());
+
+    // data source
+    dispatcher.registerHandler(AdminConstants.GET_DATA_SOURCES_REQUEST, new GetDataSources());
+    dispatcher.registerHandler(AdminConstants.CREATE_DATA_SOURCE_REQUEST, new CreateDataSource());
+    dispatcher.registerHandler(AdminConstants.MODIFY_DATA_SOURCE_REQUEST, new ModifyDataSource());
+    dispatcher.registerHandler(AdminConstants.DELETE_DATA_SOURCE_REQUEST, new DeleteDataSource());
+
+    // admin saved searches
+
+    dispatcher.registerHandler(
+        AdminConstants.ADD_ACCOUNT_LOGGER_REQUEST,
+        new AddAccountLogger(Provisioning.getInstance()));
+    dispatcher.registerHandler(
+        AdminConstants.REMOVE_ACCOUNT_LOGGER_REQUEST, new RemoveAccountLogger());
+    dispatcher.registerHandler(AdminConstants.GET_ACCOUNT_LOGGERS_REQUEST, new GetAccountLoggers());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ALL_ACCOUNT_LOGGERS_REQUEST, new GetAllAccountLoggers());
+    dispatcher.registerHandler(AdminConstants.RESET_ALL_LOGGERS_REQUEST, new ResetAllLoggers());
+
+    dispatcher.registerHandler(AdminConstants.CHECK_DIRECTORY_REQUEST, new CheckDirectory());
+
+    dispatcher.registerHandler(AdminConstants.FLUSH_CACHE_REQUEST, new FlushCache());
+
+    dispatcher.registerHandler(AdminConstants.COUNT_ACCOUNT_REQUEST, new CountAccount());
+
+    dispatcher.registerHandler(AdminConstants.GET_SHARE_INFO_REQUEST, new GetShareInfo());
+
+    // calendar cache
+    dispatcher.registerHandler(
+        AdminConstants.PURGE_ACCOUNT_CALENDAR_CACHE_REQUEST, new PurgeAccountCalendarCache());
+
+    // rights
+    dispatcher.registerHandler(
+        AdminConstants.GET_DELEGATED_ADMIN_CONSTRAINTS_REQUEST, new GetDelegatedAdminConstraints());
+    dispatcher.registerHandler(AdminConstants.GET_RIGHTS_DOC_REQUEST, new GetRightsDoc());
+    dispatcher.registerHandler(AdminConstants.GET_RIGHT_REQUEST, new GetRight());
+    dispatcher.registerHandler(
+        AdminConstants.GET_ALL_EFFECTIVE_RIGHTS_REQUEST, new GetAllEffectiveRights());
+    dispatcher.registerHandler(AdminConstants.GET_ALL_RIGHTS_REQUEST, new GetAllRights());
+    dispatcher.registerHandler(
+        AdminConstants.GET_EFFECTIVE_RIGHTS_REQUEST, new GetEffectiveRights());
+    dispatcher.registerHandler(
+        AdminConstants.GET_CREATE_OBJECT_ATTRS_REQUEST, new GetCreateObjectAttrs());
+    dispatcher.registerHandler(AdminConstants.GET_GRANTS_REQUEST, new GetGrants());
+    dispatcher.registerHandler(AdminConstants.CHECK_RIGHT_REQUEST, new CheckRight());
+    dispatcher.registerHandler(AdminConstants.GRANT_RIGHT_REQUEST, new GrantRight());
+    dispatcher.registerHandler(
+        AdminConstants.MODIFY_DELEGATED_ADMIN_CONSTRAINTS_REQUEST,
+        new ModifyDelegatedAdminConstraints());
+    dispatcher.registerHandler(AdminConstants.REVOKE_RIGHT_REQUEST, new RevokeRight());
+
+    // admin wait set
+    dispatcher.registerHandler(
+        AdminConstants.ADMIN_CREATE_WAIT_SET_REQUEST, new AdminCreateWaitSetRequest());
+    dispatcher.registerHandler(AdminConstants.ADMIN_WAIT_SET_REQUEST, new AdminWaitSetRequest());
+    dispatcher.registerHandler(
+        AdminConstants.ADMIN_DESTROY_WAIT_SET_REQUEST, new AdminDestroyWaitSetRequest());
+    dispatcher.registerHandler(AdminConstants.QUERY_WAIT_SET_REQUEST, new QueryWaitSet());
+
+    dispatcher.registerHandler(AdminConstants.GET_SERVER_STATS_REQUEST, new GetServerStats());
+    dispatcher.registerHandler(AdminConstants.GET_LOGGER_STATS_REQUEST, new GetLoggerStats());
+    dispatcher.registerHandler(AdminConstants.SYNC_GAL_ACCOUNT_REQUEST, new SyncGalAccount());
+
+    // memcached
+    dispatcher.registerHandler(
+        AdminConstants.RELOAD_MEMCACHED_CLIENT_CONFIG_REQUEST, new ReloadMemcachedClientConfig());
+    dispatcher.registerHandler(
+        AdminConstants.GET_MEMCACHED_CLIENT_CONFIG_REQUEST, new GetMemcachedClientConfig());
+
+    // local config
+    dispatcher.registerHandler(AdminConstants.RELOAD_LOCAL_CONFIG_REQUEST, new ReloadLocalConfig());
+
+    // noop
+    dispatcher.registerHandler(AdminConstants.NO_OP_REQUEST, new NoOp());
+
+    // cookie and authtoken maintenance
+    dispatcher.registerHandler(AdminConstants.CLEAR_COOKIE_REQUEST, new ClearCookie());
+    dispatcher.registerHandler(AdminConstants.LOCKOUT_MAILBOX_REQUEST, new LockoutMailbox());
+    dispatcher.registerHandler(
+        AdminConstants.REFRESH_REGISTERED_AUTHTOKENS_REQUEST, new RefreshRegisteredAuthTokens());
+
+    // Retention policy
+    dispatcher.registerHandler(
+        AdminConstants.GET_SYSTEM_RETENTION_POLICY_REQUEST, new GetSystemRetentionPolicy());
+    dispatcher.registerHandler(
+        AdminConstants.CREATE_SYSTEM_RETENTION_POLICY_REQUEST, new CreateSystemRetentionPolicy());
+    dispatcher.registerHandler(
+        AdminConstants.MODIFY_SYSTEM_RETENTION_POLICY_REQUEST, new ModifySystemRetentionPolicy());
+    dispatcher.registerHandler(
+        AdminConstants.DELETE_SYSTEM_RETENTION_POLICY_REQUEST, new DeleteSystemRetentionPolicy());
+
+    // store manager verifier
+
+    // Filter rules
+    dispatcher.registerHandler(AdminConstants.GET_FILTER_RULES_REQUEST, new GetFilterRules());
+    dispatcher.registerHandler(AdminConstants.MODIFY_FILTER_RULES_REQUEST, new ModifyFilterRules());
+    dispatcher.registerHandler(
+        AdminConstants.GET_OUTGOING_FILTER_RULES_REQUEST, new GetOutgoingFilterRules());
+    dispatcher.registerHandler(
+        AdminConstants.MODIFY_OUTGOING_FILTER_RULES_REQUEST, new ModifyOutgoingFilterRules());
+
+  }
+
+  /**
+   * @param request
+   * @return
+   * @throws ServiceException
+   */
+  public static Map<String, Object> getAttrs(Element request) throws ServiceException {
+    return getAttrs(request, false);
+  }
+
+  /**
+   * Given: <request> <a n="name">VALUE</a> <a n="name2">VALUE</a> ... <request>
+   *
+   * <p>Return a map of name,value pairs
+   *
+   * @param request
+   * @return
+   * @throws ServiceException
+   */
+  public static Map<String, Object> getAttrs(Element request, boolean ignoreEmptyValues)
+      throws ServiceException {
+    Map<String, Object> result = new HashMap<>();
+    for (Element a : request.listElements(AdminConstants.E_A)) {
+      String name = a.getAttribute(AdminConstants.A_N);
+      String value = a.getText();
+      if (!ignoreEmptyValues || (value != null && value.length() > 0))
+        StringUtil.addToMultiMap(result, name, value);
+    }
+    return result;
+  }
+
+  protected FilesInternalClient getFilesClient() {
+    return FilesInternalClient.atURL(LC.files_service_url.value());
+  }
+
+}

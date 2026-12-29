@@ -1,0 +1,24 @@
+{
+  "buildDir": "/tmp",
+  "description": "Zextras Suite",
+  "name": "carbonio-mailbox",
+  "output": "artifacts",
+  "skipDeps": ["carbonio-core", "pending-setups", "service-discover", "service-discover-base"],
+  "projects": [
+    {
+      "name": "appserver-conf"
+    },
+    {
+      "name": "appserver-db"
+    },
+    {
+      "name": "appserver-service"
+    },
+    {
+      "name": "common-appserver-conf"
+    },
+    {
+      "name": "mailbox-jar"
+    }
+  ]
+}

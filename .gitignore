@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+#
+# SPDX-License-Identifier: CC0-1.0
+
+.classpath
+*.iml
+.project
+.settings/
+.idea/
+.vscode/
+build/
+bin/
+.DS_Store
+outgoing
+.metadata/
+.recommenders/
+store/.pmd
+store/.ruleset
+eclipse-ivysettings.xml
+store/tmp/
+build.properties
+*.deb
+
+# Ignore Gradle project-specific cache directory
+.gradle
+
+# Ignore Gradle build output directory
+build
+**/**/out/
+.flattened-pom.xml
+
+target/
+**/common-passwords.txt
+/store/opt/
+
+# Ignore asdf local config
+.tool-versions
+/artifacts/x86_64/
+/artifacts/
+/store/ldap/generated/
+/data/
+/node_modules/
+/mailbox-ldap-lib/ldap/generated/
+/attribute-manager/
+/store/cacerts
+/store/cacerts_trusted
+
+# Local Maven settings — contain Nexus credentials, never commit
+nexus-maven-settings.xml

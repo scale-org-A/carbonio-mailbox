@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.service.mail;
+
+import com.zextras.mailbox.soap.SoapTestSuite;
+import com.zextras.mailbox.util.AccountAction;
+import com.zextras.mailbox.util.SoapClient.SoapResponse;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.MailConstants;
+import com.zimbra.cs.account.Account;
+import com.zimbra.cs.account.Provisioning;
+import com.zimbra.cs.mailbox.Mailbox;
+import com.zimbra.soap.JaxbUtil;
+import com.zimbra.soap.mail.message.AutoCompleteRequest;
+import com.zimbra.soap.mail.message.AutoCompleteResponse;
+import com.zimbra.soap.mail.message.CreateContactRequest;
+import com.zimbra.soap.mail.type.ContactSpec;
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import org.apache.hc.core5.http.HttpStatus;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+
+
+@Tag("api")
+public class AutoCompleteTest extends SoapTestSuite {
+
+  
+  private static AccountAction.Factory accountActionFactory;
+  public String testName;
+
+  @BeforeAll
+  static void beforeAll() throws Exception {
+    Provisioning provisioning = Provisioning.getInstance();
+    
+    accountActionFactory = getAccountActionFactory();
+  }
+  
+  @Test
+  void test3951() throws Exception {
+    Account account = createAccount().create();
+    Element request = new Element.XMLElement(MailConstants.AUTO_COMPLETE_REQUEST);
+    request.addAttribute("name", " ");
+    final SoapResponse response = getSoapClient().newRequest().setCaller(account).setSoapBody(request)
+        .execute();
+    Assertions.assertEquals(HttpStatus.SC_UNPROCESSABLE_ENTITY,
+        response.statusCode());
+    Assertions.assertTrue(response.body().contains("invalid request: name parameter is empty"));
+  }
+
+  @Test
+  @DisplayName("Account 1, without READ permission on ROOT, requests account 2 contacts, get 500 permission denied.")
+  void shouldThrowCannotAccessAccountFolderIfNoReadGrant() throws Exception {
+    final String prefix = "test-";
+    final Account account1 = createAccount().create();
+    final Account account2 = createAccount().create();
+    accountActionFactory.forAccount(account2).grantFolderRightTo(account1, "r",
+        Mailbox.ID_FOLDER_CALENDAR);
+    getSoapClient().executeSoap(account2, new CreateContactRequest(
+        new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com")));
+    getSoapClient().executeSoap(account2, new CreateContactRequest(
+        new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com")));
+    final Element request = JaxbUtil.jaxbToElement(new AutoCompleteRequest(prefix));
+    final SoapResponse execute = getSoapClient().newRequest()
+        .setCaller(account1).setRequestedAccount(account2).setSoapBody(request).execute();
+    final String responseBody = execute.body();
+    Assertions.assertEquals(HttpStatus.SC_UNPROCESSABLE_ENTITY,
+        execute.statusCode());
+    Assertions.assertTrue(
+        responseBody.contains("Permission denied: cannot access requested folder"));
+  }
+
+  @Test
+  @DisplayName("Account 1, without ANY Grants, executes Autocomplete requesting account 2, get 500 permission denied.")
+  void shouldThrowCannotAccessAccountIfNoGrantsGiven() throws Exception {
+    final String prefix = "test-";
+    final Account account1 = createAccount().create();
+    final Account account2 = createAccount().create();
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    final SoapResponse execute = getSoapClient().newRequest().setCaller(account1)
+        .setRequestedAccount(account2).setSoapBody(new AutoCompleteRequest(prefix)).execute();
+    final String responseBody = execute.body();
+    Assertions.assertEquals(HttpStatus.SC_UNPROCESSABLE_ENTITY, execute.statusCode());
+    Assertions.assertTrue(
+        responseBody.contains("permission denied: can not access account " + account2.getId()));
+  }
+
+  @Test
+  @DisplayName("Account 1, with READ Grants on root, executes Autocomplete requesting account 2, gets contacts.")
+  void shouldGetContactsOfSharedAccount() throws Exception {
+    final String prefix = "test-";
+    final Account account1 = createAccount().create();
+    final Account account2 = createAccount().create();
+    accountActionFactory.forAccount(account2)
+        .grantFolderRightTo(account1, "r", Mailbox.ID_FOLDER_ROOT);
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    final SoapResponse execute = getSoapClient().newRequest().setCaller(account1)
+        .setRequestedAccount(account2).setSoapBody(new AutoCompleteRequest(prefix)).execute();
+    final String responseBody = execute.body();
+    final AutoCompleteResponse autoCompleteResponse = JaxbUtil.elementToJaxb(
+        Element.parseXML(responseBody).getElement("Body").getElement(
+            MailConstants.AUTO_COMPLETE_RESPONSE), AutoCompleteResponse.class);
+    Assertions.assertEquals(2, autoCompleteResponse.getMatches().size());
+    Assertions.assertEquals(HttpStatus.SC_OK, execute.statusCode());
+  }
+
+  @Test
+  @DisplayName("Account 1, with READ Grants on Contacts and Emailed Contacts, requests autocomplete on account2 7 and 13 folder, gets contacts.")
+  void shouldGetContactsOfSharedAccountWhenSettingFolders() throws Exception {
+    final String prefix = "test-";
+    final Account account1 = createAccount().create();
+    final Account account2 = createAccount().create();
+    accountActionFactory.forAccount(account2)
+        .grantFolderRightTo(account1, "r", Mailbox.ID_FOLDER_ROOT);
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+    getSoapClient().newRequest()
+        .setCaller(account2).setSoapBody(new CreateContactRequest(
+            new ContactSpec().addEmail(prefix + UUID.randomUUID() + "something.com"))).execute();
+
+    final AutoCompleteRequest autoCompleteRequest = new AutoCompleteRequest(prefix);
+    autoCompleteRequest.setFolderList(
+        Mailbox.ID_FOLDER_AUTO_CONTACTS + "," + Mailbox.ID_FOLDER_CONTACTS);
+    final SoapResponse execute = getSoapClient().newRequest().setCaller(account1)
+        .setRequestedAccount(account2).setSoapBody(autoCompleteRequest).execute();
+    final String responseBody = execute.body();
+    final AutoCompleteResponse autoCompleteResponse = JaxbUtil.elementToJaxb(
+        Element.parseXML(responseBody).getElement("Body").getElement(
+            MailConstants.AUTO_COMPLETE_RESPONSE), AutoCompleteResponse.class);
+    Assertions.assertEquals(3, autoCompleteResponse.getMatches().size());
+    Assertions.assertEquals(HttpStatus.SC_OK, execute.statusCode());
+  }
+
+}

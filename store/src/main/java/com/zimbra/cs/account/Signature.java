@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.account;
+
+import com.zimbra.util.SignatureUtil;
+import java.io.IOException;
+import java.io.StringReader;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+import com.zimbra.common.account.ZAttrProvisioning;
+import com.zimbra.common.mime.MimeConstants;
+import com.zimbra.common.util.ZimbraLog;
+import com.zimbra.cs.html.BrowserDefang;
+import com.zimbra.cs.html.DefangFactory;
+
+public class Signature extends AccountProperty implements Comparable {
+
+    public Signature(Account acct, String name, String id, Map<String, Object> attrs, Provisioning prov) {
+        super(acct, name, id, attrs, prov);
+    }
+
+    @Override
+    public EntryType getEntryType() {
+        return EntryType.SIGNATURE;
+    }
+
+	public static class SignatureContent {
+        private String mMimeType;
+        private String mContent;
+
+        public SignatureContent(String mimeType, String content) {
+            mMimeType = mimeType;
+            mContent = content;
+        }
+
+        public String getMimeType() { return mMimeType; }
+        public String getContent() { return mContent; }
+    }
+
+    public Set<SignatureContent> getContents() {
+        Set<SignatureContent> contents = new HashSet<>();
+        BrowserDefang defanger = DefangFactory.getDefanger(MimeConstants.CT_TEXT_HTML);
+      for (Map.Entry<String, String> stringStringEntry : SignatureUtil.ATTR_TYPE_MAP.entrySet()) {
+        Map.Entry entry = (Map.Entry) stringStringEntry;
+
+        String content = getAttr((String) entry.getKey());
+        if (content != null) {
+          if (entry.getKey().equals(ZAttrProvisioning.A_zimbraPrefMailSignatureHTML)) {
+
+            StringReader reader = new StringReader(content);
+            try {
+              content = defanger.defang(reader, false);
+            } catch (IOException e) {
+              ZimbraLog.misc.info("Error sanitizing html signature: %s", content);
+            }
+
+          }
+          contents.add(new SignatureContent((String) entry.getValue(), content));
+        }
+      }
+        return contents;
+    }
+}

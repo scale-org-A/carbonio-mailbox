@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.common.localconfig;
+
+
+
+/**
+ * Various switches to turn features on/off, mainly for measuring the
+ * performance overhead.  Refer to the code that uses these keys to
+ * see precisely which code paths are avoided by turning a feature off.
+ *
+ * @since 2005. 4. 25.
+ */
+public final class DebugConfig {
+
+    private DebugConfig() {
+    }
+
+    /** If true, turns off filtering of incoming messages. */
+    public static final boolean disableIncomingFilter = value("debug_disable_filter", false);
+
+    /** If true, turns off filtering of outgoing messages. */
+    public static final boolean disableOutgoingFilter = value("debug_disable_outgoing_filter", false);
+
+    /** If true, turns off DHTML UI's highlighting of attachment with search
+     *  hit. */
+    public static final boolean disableIndexingAttachmentsSeparately =
+            value("debug_disable_indexing_attachments_separately", false);
+
+    /** If true, turns off searching for ANDed list of terms spanning multiple
+     *  attachments in a message. */
+    public static final boolean disableIndexingAttachmentsTogether =
+            value("debug_disable_indexing_attachments_together", false);
+
+    /** If true, allow VALARMs whose ACTION is PROCEDURE. (false by default) */
+    public static final boolean calendarAllowProcedureAlarms = value("debug_calendar_allow_procedure_alarms", false);
+
+    /** If true, convert AUDIO and PROCEDURE VALARMs to DISPLAY when serializing to xml,
+     *  so ZWC can see them as regular alarms. (true by default) */
+    public static final boolean calendarConvertNonDisplayAlarm =
+            value("debug_calendar_convert_non_display_alarms", true);
+
+    /** If true, use alarms specified by organizer in an invite email.  If
+     *  false (default), discard organizer alarms and set one based on
+     *  attendee's preferences. */
+    public static final boolean calendarAllowOrganizerSpecifiedAlarms =
+            value("debug_calendar_allow_organizer_specified_alarms", false);
+
+    /** If true, fsync is skipped for redolog writes. */
+    public static final boolean disableRedoLogFsync = value("debug_disable_redolog_fsync", false);
+
+    /** If true, fsync is skipped for message blob file saving. */
+    public static final boolean disableMessageStoreFsync = value("debug_disable_message_store_fsync", false);
+
+    /** If true, convert TZ-relative times to UTC time in SOAP responses for
+     *  non-recurring appointments/tasks.  Recurring series or instances are
+     *  unaffected by this switch. */
+    public static final boolean calendarForceUTC = value("debug_calendar_force_utc", false);
+
+    /** Whether to send permission denied auto reply when organizer is not
+     *  permitted to invite user and user is an indirect attendee through a
+     *  mailing list rather than a directly named attendee.  Default is to
+     *  suppress auto reply to reduce noise. */
+    public static final boolean calendarEnableInviteDeniedReplyForUnlistedAttendee =
+            value("debug_calendar_enable_invite_denied_reply_for_unlisted_attendee", false);
+
+    /** If true, every item marked as "modified" in the Mailbox's cache is
+     *  checked against the database at the end of the transaction in order
+     *  to ensure cache consistency (very expensive) */
+    public static final boolean checkMailboxCacheConsistency = value("debug_check_mailbox_cache_consistency", false);
+
+    public static final boolean disableCalendarTZMatchByID = value("debug_disable_calendar_tz_match_by_id", false);
+    public static final boolean disableCalendarTZMatchByRule = value("debug_disable_calendar_tz_match_by_rule", false);
+    public static final boolean disableMimeConvertersForCalendarBlobs =
+            value("debug_force_mime_converters_for_calendar_blobs", false);
+
+    /** If true, disable the memcached-based folders/tags cache of mailboxes. */
+    public static final boolean disableFoldersTagsCache = value("debug_disable_folders_tags_cache", false);
+    public static final boolean enableContactLocalizedSort = value("debug_enable_contact_localized_sort", true);
+    public static final boolean disableGroupTargetForAdminRight = value("disable_group_target_for_admin_right", false);
+    public static final boolean disableCalendarReminderEmail = value("debug_disable_calendar_reminder_email", false);
+    public static final int imapSerializedSessionNotificationOverloadThreshold =
+            value("debug_imap_serialized_session_notification_overload_threshold", 100);
+    public static final int imapSessionSerializerFrequency = value("debug_imap_session_serializer_frequency", 120);
+    public static final boolean imapCacheConsistencyCheck = value("debug_imap_cache_consistency_check", false);
+    public static final int imapSessionInactivitySerializationTime =
+            value("debug_imap_session_inactivity_serialization_time", 600);
+    public static final int imapTotalNonserializedSessionFootprintLimit =
+            value("debug_imap_total_nonserialized_session_footprint_limit", Integer.MAX_VALUE);
+    public static final boolean imapTerminateSessionOnClose = value("imap_terminate_session_on_close", false);
+    public static final boolean imapSerializeSessionOnClose = value("imap_serialize_session_on_close", true);
+
+    /** For QA only. bug 57279 */
+    public static final boolean allowModifyingDeprecatedAttributes =
+            value("allow_modifying_deprecated_attributes", true);
+    public static final boolean enableRdate = value("debug_enable_calendar_rdate", false);
+    public static final boolean enableThisAndFuture = value("debug_enable_calendar_thisandfuture", false);
+    public static final boolean caldavAllowAttendeeForOrganizer =
+            value("debug_caldav_allow_attendee_for_organizer", false);
+
+    /** TODO: Replace/remove when support persistence of DavName to DB instead of in memory cache.
+     *        In memory cache version developed to enable a test mode which is more compatible with
+     *        URL: http://svn.calendarserver.org/repository/calendarserver/CalDAVTester/trunk
+     *        As currently implemented, this is only useful for testing.  Names are lost on restart
+     *        which would cause problems for some clients.
+     */
+    public static final boolean enableDAVclientCanChooseResourceBaseName =
+            value("debug_caldav_enable_dav_client_can_choose_resource_basename", false);
+
+    public static boolean certAuthCaptureClientCertificate =
+        value("debug_certauth_capture_client_certificate", false);
+
+    public static final String defangStyleUnwantedFunc = value(
+            "defang_style_unwanted_func",
+            "\\w+\\s*\\(.*?\\)");
+    public static final String defangValidExtUrl = value(
+            "defang_valid_ext_url",
+            "^(https?://[\\w-].*|mailto:.*|notes:.*|smb:.*|ftp:.*|gopher:.*|news:.*|tel:.*|callto:.*|webcal:.*|feed:.*:|file:.*|#.+)");
+    public static final String defangValidImgFile = value(
+            "defang_valid_img_file", "\\.(jpg|jpeg|png|gif|bmp|aspx)((\\?)?)");
+    public static final String defangValidIntImg = value(
+            "defang_valid_int_img", "^data\\s*:image/|^cid:");
+
+    public static final String defangValidConvertdFile = value(
+            "defang_valid_convertd_file",
+            "^index\\..*\\..*\\.(jpg|jpeg|png|gif)$");
+    public static final String defangComment = value("defang_comment",
+            "/\\*.*?\\*/");
+    public static final String defangAvJsEntity = value("defang_av_js_entity",
+            "&\\{[^}]*\\}");
+    public static final String defangAvScriptTag = value("defang_av_script_tag",
+            "</?script/?>");
+    public static final String defangAvJavascript = value("defang_av_javascript",
+            "^\\s*javascript\\s*:");
+    public static final String defangAvVbscript = value("defang_av_vbscript",
+        "^\\s*vbscript\\s*:");
+    public static final String defangAvTab = value("defang_av_tab",
+        "^*((&|&amp;)((Tab;)|(#[0]*9;)))|(\t)");
+    public static final String defangACanAllowScripts = value("defang_a_scripts",
+        "href,action");
+    public static final String defangStyleUnwantedImport = value(
+            "defang_style_unwanted_import",
+            "@import(\\s)*((\'|\")?(\\s)*(http://|https://)?([^\\s;]*)(\\s)*(\'|\")?(\\s)*;?)");
+
+    public static final String xhtmlWhitelistedTags = value("defang_xhtml_whitelisted_tags",
+        "a,abbr,acronym,blockquote,div,font,h1,h2,h3,h4,h5,h6,img,li,ol,p,span,table,td,th,tr,ul");
+
+    public static final String xhtmlWhitelistedAttributes = value("defang_xhtml_whitelisted_attributes",
+        "abbr,align,alt,border,cellpadding,cellspacing,cite,class,color,colspan,height,href,id,name,rel,rev,rowspan,size,src,style,title,target,valign,width");
+
+    public static boolean defang_block_form_same_host_post_req = value("defang_block_form_same_host_post_req", true);
+
+
+    public static final boolean disableShareExpirationListener =
+            value("debug_disable_share_expiration_listener", false);
+
+    public static final boolean skipVirtualAccountRegistrationPage =
+            value("skip_virtual_account_registration_page", false);
+
+    public static final boolean ldapNoopSearchSupported =
+        value("ldap_noop_search_supported", true);
+
+    public static final int sendGroupShareNotificationSynchronouslyThreshold =
+        value("send_group_share_notification_synchronously_threshold", 20);
+
+    //bug 90468: interval in ms for forced folder recalc. default to 0/never
+    public static final int visibileFolderRecalcInterval =
+         value("visible_folder_recal_interval", 0);
+
+    public static final boolean debugMailboxLock =
+            value("debug_mailbox_lock", false);
+
+    public static final boolean allowUnauthedPing = value("allow_unauthed_ping", false);
+
+    public static final String defangImgSkipOwaspSanitize = value("defang_img_skip_owasp_sanitize", "^cid:.*@");
+    public static final String defangOwaspValidImgTag = value("owasp_valid_img_tag", "<\\s*img");
+    public static final String defangStyleUnwantedStrgPattern = value("defang_style_unwanted_strg_pattern", "\\s*(('){2,})");
+    public static final String defangOnloadMethod = value("defang_owasp_alert_tag", "onload=.*\\(.*\\)");
+
+    public static final boolean imapForceSpecialUse = value("imap_force_special_use", true);
+
+    /**
+     * "sync_maximum_change_count" page limit of maximum changes to be sent in a SyncResponse.
+     */
+    public static final int syncMaximumChangeCount = value ("sync_maximum_change_count", 3990);
+
+    /**
+     * "sync_maximum_delete_count" page limit of maximum deleted items to be sent in a SyncResponse.
+     */
+    public static final int syncMaximumDeleteCount = value ("sync_maximum_delete_count", 0);
+
+    /*
+     *  Turn off the detection logic of a series of symbol characters in the sender's
+     *  display name.  If this key is false (default), a sender's display name which
+     *  consists of a certain length of consecutive symbols will not be tokenized,
+     *  but treated as a whole, like a smiley mark.
+     */
+    public static boolean disableDetectConsecutiveSymbolsInSenderNameAsSmileyMark =
+            value("debug_disable_detect_consecutive_symbols_in_sender_name_as_smiley_mark", false);
+
+    /* If "debug_disable_detect_consecutive_symbols_in_sender_name_as_smiley_mark" is in effect,
+     * this determines the maximum length of the consecutive symbols.
+     */
+    public static int numberOfConsecutiveSymbolsInSenderName =
+            value("debug_number_of_consecutive_symbols_in_sender_name", 3);
+
+    // not more than 10000 entries.
+    public static long invalidPasswordMaxCacheSize =
+        value("debug_invalid_password_cache_max_size", 10000);
+
+    //default 2 days.
+    public static int invalidPasswordCacheExpirationInMinutes =
+        value("debug_invalid_password_cache_expiration_in_minutes", 2880);
+
+    /**
+     * "restricted_server_ldap_attributes" comma separated list of restricted server ldap attributes
+     */
+    public static final String restrictedServerLDAPAttributes = value ("restricted_server_ldap_attributes", "zimbraSSLPrivateKey");
+
+    /**
+     * sleep time between account rename and alias creation for testing mail delivery during change of primary email
+     */
+    public static final int sleepTimeForTestingChangePrimaryEmail = value ("change_primary_email_sleep_time", 0);
+    
+    /**
+     * time given to owasp service for html sanitization in seconds
+     */
+    public static final int owasp_html_sanitizer_timeout = value ("owasp_html_sanitizer_timeout", 15);
+
+    private static boolean value(String key, boolean defaultValue) {
+        String value = LC.get(key);
+        return value.isEmpty() ? defaultValue : Boolean.parseBoolean(value);
+    }
+
+    private static int value(String key, int defaultValue) {
+        String value = LC.get(key);
+        try {
+            return value.isEmpty() ? defaultValue : Integer.parseInt(value);
+        } catch (Exception e) {
+            return defaultValue;
+        }
+    }
+
+    private static String value(String key, String defaultValue) {
+        String value = LC.get(key);
+        try {
+            return value.isEmpty() ? defaultValue : value;
+        } catch (Exception e) {
+            return defaultValue;
+        }
+    }
+}

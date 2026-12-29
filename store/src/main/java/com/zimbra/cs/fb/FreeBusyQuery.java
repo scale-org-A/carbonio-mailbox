@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.fb;
+
+import com.zimbra.common.account.Key.AccountBy;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.util.ZimbraLog;
+import com.zimbra.cs.account.Account;
+import com.zimbra.cs.account.GuestAccount;
+import com.zimbra.cs.account.Provisioning;
+import com.zimbra.cs.mailbox.Appointment;
+import com.zimbra.cs.mailbox.Mailbox;
+import com.zimbra.cs.mailbox.MailboxCalendar;
+import com.zimbra.cs.mailbox.MailboxManager;
+import com.zimbra.cs.mailbox.OperationContext;
+import com.zimbra.cs.service.mail.ToXML;
+import com.zimbra.soap.ZimbraSoapContext;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import javax.servlet.http.HttpServletRequest;
+
+public class FreeBusyQuery {
+  public static final int CALENDAR_FOLDER_ALL = -1;
+
+  private Account mRequestor;
+  private long mStart;
+  private long mEnd;
+  private String mExApptUid;
+
+  private HashMap<String, Account> mTargets;
+  private HashMap<String, Integer> mTargetFolder; // optional calendar folder id for each target
+
+  // needed for proxying to another mailbox server
+  private HttpServletRequest mReq;
+  private ZimbraSoapContext mCtxt;
+
+  public FreeBusyQuery(
+      HttpServletRequest httpReq,
+      ZimbraSoapContext zsc,
+      Account requestor,
+      long start,
+      long end,
+      String exApptUid) {
+    this(httpReq, requestor, start, end, exApptUid);
+    mCtxt = zsc;
+  }
+
+  public FreeBusyQuery(
+      HttpServletRequest httpReq, Account requestor, long start, long end, String exApptUid) {
+    mReq = httpReq;
+    mRequestor = requestor;
+    mStart = start;
+    mEnd = end;
+    mExApptUid = exApptUid;
+    mTargets = new HashMap<>();
+    mTargetFolder = new HashMap<>();
+  }
+
+  public void addAccountId(String accountId, int calFolderId) {
+    addUser(accountId, getAccountFromId(accountId), calFolderId);
+  }
+
+  public void addEmailAddress(String emailAddr, int calFolderId) {
+    addUser(emailAddr, getAccountFromName(emailAddr), calFolderId);
+  }
+
+  public void addId(String id, int calFolderId) {
+    addUser(id, getAccountFromUid(id), calFolderId);
+  }
+
+  private void addUser(String id, Account acct, int calFolderId) {
+    mTargets.put(id, acct);
+    mTargetFolder.put(id, calFolderId);
+  }
+
+  private Account getAccountFromUid(String uid) {
+    Provisioning prov = Provisioning.getInstance();
+    Account acct = null;
+    try {
+      if (Provisioning.isUUID(uid)) acct = prov.get(AccountBy.id, uid);
+      else acct = prov.get(AccountBy.name, uid);
+    } catch (ServiceException e) {
+      acct = null;
+    }
+    return acct;
+  }
+
+  private Account getAccountFromId(String id) {
+    try {
+      return Provisioning.getInstance().get(AccountBy.id, id);
+    } catch (ServiceException e) {
+    }
+    return null;
+  }
+
+  private Account getAccountFromName(String name) {
+    try {
+      return Provisioning.getInstance().get(AccountBy.name, name);
+    } catch (ServiceException e) {
+    }
+    return null;
+  }
+
+  private void prepareRequests(
+      ArrayList<FreeBusy> local, RemoteFreeBusyProvider remote, ArrayList<String> external) {
+    for (String id : mTargets.keySet()) {
+      Account acct = mTargets.get(id);
+      try {
+        if (acct == null
+            || acct.isAccountExternal()
+            || acct.getBooleanAttr(Provisioning.A_zimbraFreebusyLocalMailboxNotActive, false)) {
+          external.add(id);
+          continue;
+        }
+        int folder = mTargetFolder.get(id);
+
+        if (Provisioning.getInstance().onLocalServer(acct)) {
+          Mailbox mbox = MailboxManager.getInstance().getMailboxByAccount(acct);
+          OperationContext octxt = null;
+          if (mCtxt != null && mCtxt.getAuthToken() != null)
+            octxt = new OperationContext(mCtxt.getAuthToken());
+          else if (mRequestor != null) octxt = new OperationContext(mRequestor);
+          else octxt = new OperationContext(GuestAccount.ANONYMOUS_ACCT);
+          Appointment exAppt = null;
+          if (mExApptUid != null) {
+            Appointment ci = new MailboxCalendar(mbox).getCalendarItemByUid(octxt, mExApptUid);
+            if (ci instanceof Appointment) exAppt = (Appointment) ci;
+          }
+          local.add(new MailboxCalendar(mbox).getFreeBusy(octxt, id, mStart, mEnd, folder, exAppt));
+        } else {
+          remote.addFreeBusyRequest(acct, id, folder);
+        }
+      } catch (ServiceException e) {
+        ZimbraLog.fb.error("cannot get free/busy for " + id, e);
+      }
+    }
+  }
+
+  public Collection<FreeBusy> getResults() {
+    RemoteFreeBusyProvider remote =
+        new RemoteFreeBusyProvider(mReq, mCtxt, mStart, mEnd, mExApptUid);
+    ArrayList<String> external = new ArrayList<>();
+    ArrayList<FreeBusy> fbList = new ArrayList<>();
+    prepareRequests(fbList, remote, external);
+
+    fbList.addAll(remote.getResults());
+    fbList.addAll(noDataFor(external));
+    return fbList;
+  }
+
+  public void getResults(Element response) {
+    RemoteFreeBusyProvider remote =
+        new RemoteFreeBusyProvider(mReq, mCtxt, mStart, mEnd, mExApptUid);
+    ArrayList<String> external = new ArrayList<>();
+    ArrayList<FreeBusy> fbList = new ArrayList<>();
+    prepareRequests(fbList, remote, external);
+
+    for (FreeBusy fb : fbList) ToXML.encodeFreeBusy(response, fb);
+    remote.addResults(response);
+    for (FreeBusy fb : noDataFor(external)) ToXML.encodeFreeBusy(response, fb);
+  }
+
+  private List<FreeBusy> noDataFor(List<String> external) {
+    return external.stream().map(id -> FreeBusy.nodataFreeBusy(id, mStart, mEnd)).toList();
+  }
+}

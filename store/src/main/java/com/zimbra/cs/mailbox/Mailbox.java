@@ -1,0 +1,3970 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.mailbox;
+
+import com.google.common.base.MoreObjects;
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Ints;
+import com.googlecode.concurrentlinkedhashmap.ConcurrentLinkedHashMap;
+import com.zextras.mailbox.calendar.AppointmentRepository;
+import com.zextras.mailbox.mail.ConversationRepository;
+import com.zextras.mailbox.mail.TombstoneRepository;
+import com.zextras.mailbox.quota.QuotaCheckSingleton;
+import com.zimbra.common.account.Key.AccountBy;
+import com.zimbra.common.localconfig.DebugConfig;
+import com.zimbra.common.localconfig.LC;
+import com.zimbra.common.mailbox.BaseItemInfo;
+import com.zimbra.common.mailbox.FolderConstants;
+import com.zimbra.common.mailbox.MailboxStore;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.util.ByteUtil;
+import com.zimbra.common.util.Pair;
+import com.zimbra.common.util.UUIDUtil;
+import com.zimbra.common.util.ZimbraLog;
+import com.zimbra.cs.account.AccessManager;
+import com.zimbra.cs.account.Account;
+import com.zimbra.cs.account.AuthToken;
+import com.zimbra.cs.account.DataSource;
+import com.zimbra.cs.account.Domain;
+import com.zimbra.cs.account.Provisioning;
+import com.zimbra.cs.account.ProvisioningCache;
+import com.zimbra.cs.db.DbAppointment;
+import com.zimbra.cs.db.DbConversation;
+import com.zimbra.cs.db.DbMailItem;
+import com.zimbra.cs.db.DbMailbox;
+import com.zimbra.cs.db.DbPool;
+import com.zimbra.cs.db.DbPool.DbConnection;
+import com.zimbra.cs.db.DbTag;
+import com.zimbra.cs.db.DbTombstone;
+import com.zimbra.cs.db.DbVolumeBlobs;
+import com.zimbra.cs.index.IndexDocument;
+import com.zimbra.cs.mailbox.FoldersTagsCache.FoldersTags;
+import com.zimbra.cs.mailbox.MailItem.PendingDelete;
+import com.zimbra.cs.mailbox.MailItem.TargetConstraint;
+import com.zimbra.cs.mailbox.MailServiceException.NoSuchItemException;
+import com.zimbra.cs.mailbox.MailboxListener.ChangeNotification;
+import com.zimbra.cs.mailbox.acl.EffectiveACLCache;
+import com.zimbra.cs.mailbox.calendar.cache.CalendarCacheManager;
+import com.zimbra.cs.mailbox.util.TypedIdList;
+import com.zimbra.cs.redolog.op.CreateMailbox;
+import com.zimbra.cs.redolog.op.CreateMessage;
+import com.zimbra.cs.redolog.op.DeleteConfig;
+import com.zimbra.cs.redolog.op.DeleteMailbox;
+import com.zimbra.cs.redolog.op.RedoableOp;
+import com.zimbra.cs.redolog.op.RenameMailbox;
+import com.zimbra.cs.redolog.op.SetConfig;
+import com.zimbra.cs.service.AuthProvider;
+import com.zimbra.cs.session.PendingLocalModifications;
+import com.zimbra.cs.session.PendingModifications;
+import com.zimbra.cs.session.PendingModifications.Change;
+import com.zimbra.cs.session.Session;
+import com.zimbra.cs.session.SessionCache;
+import com.zimbra.cs.session.SoapSession;
+import com.zimbra.cs.stats.ZimbraPerf;
+import com.zimbra.cs.store.Blob;
+import com.zimbra.cs.store.MailboxBlob;
+import com.zimbra.cs.store.StoreManager;
+import com.zimbra.cs.store.StoreManager.StoreFeature;
+import com.zimbra.cs.util.SpoolingCache;
+import com.zimbra.cs.util.Zimbra;
+import java.io.IOException;
+import java.lang.ref.SoftReference;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
+
+/**
+ * @since Jun 13, 2004
+ */
+public class Mailbox implements MailboxStore {
+
+  static final ConversationRepository CONVERSATION_REPOSITORY = new DbConversation();
+
+  static final AppointmentRepository APPOINTMENT_REPOSITORY = new DbAppointment();
+  static final TombstoneRepository TOMBSTONE_REPOSITORY = new DbTombstone();
+
+  public static final int ID_AUTO_INCREMENT = FolderConstants.ID_AUTO_INCREMENT; // -1;
+  public static final int ID_FOLDER_USER_ROOT = FolderConstants.ID_FOLDER_USER_ROOT; // 1;
+  public static final int ID_FOLDER_INBOX = FolderConstants.ID_FOLDER_INBOX; // 2;
+  public static final int ID_FOLDER_TRASH = FolderConstants.ID_FOLDER_TRASH; // 3;
+  public static final int ID_FOLDER_SPAM = FolderConstants.ID_FOLDER_SPAM; // 4;
+  public static final int ID_FOLDER_SENT = FolderConstants.ID_FOLDER_SENT; // 5;
+  public static final int ID_FOLDER_DRAFTS = FolderConstants.ID_FOLDER_DRAFTS; // 6;
+  public static final int ID_FOLDER_CONTACTS = FolderConstants.ID_FOLDER_CONTACTS; // 7;
+  public static final int ID_FOLDER_TAGS = FolderConstants.ID_FOLDER_TAGS; // 8;
+  public static final int ID_FOLDER_CONVERSATIONS = FolderConstants.ID_FOLDER_CONVERSATIONS; // 9;
+  public static final int ID_FOLDER_CALENDAR = FolderConstants.ID_FOLDER_CALENDAR; // 10;
+  public static final int ID_FOLDER_ROOT = FolderConstants.ID_FOLDER_ROOT; // 11;
+
+  public static final int ID_FOLDER_AUTO_CONTACTS = FolderConstants.ID_FOLDER_AUTO_CONTACTS; // 13;
+  // ID_FOLDER_PROFILE Was used for folder related to ProfileServlet which was used in pre-release
+  // Iron Maiden only.
+  // Old mailboxes may still contain a system folder with id 18
+  @Deprecated public static final int ID_FOLDER_PROFILE = FolderConstants.ID_FOLDER_PROFILE; // 18;
+
+  private static final int ID_FOLDER_UNSUBSCRIBE = FolderConstants.ID_FOLDER_UNSUBSCRIBE; // 19;
+  public static final int ID_FOLDER_ARCHIVE = FolderConstants.ID_FOLDER_ARCHIVE; // 20;
+  // This id should be incremented if any new ID_FOLDER_* is added.
+  public static final int HIGHEST_SYSTEM_ID = FolderConstants.HIGHEST_SYSTEM_ID; // 20;
+
+  public static final int FIRST_USER_ID = 256;
+
+  public static final class MailboxData implements Cloneable {
+    public int id;
+    public int schemaGroupId;
+    public String accountId;
+    public long size;
+    public int contacts;
+    public short indexVolumeId;
+    public int lastBackupDate;
+    public int lastItemId;
+    public int lastChangeId;
+    public long lastChangeDate;
+    public int lastWriteDate;
+    public int recentMessages;
+    public int trackSync;
+    public boolean trackImap;
+    public Set<String> configKeys;
+    public MailboxVersion version;
+    public int itemcacheCheckpoint;
+
+    @Override
+    protected MailboxData clone() {
+      MailboxData mbd = new MailboxData();
+      mbd.id = id;
+      mbd.schemaGroupId = schemaGroupId;
+      mbd.accountId = accountId;
+      mbd.size = size;
+      mbd.contacts = contacts;
+      mbd.indexVolumeId = indexVolumeId;
+      mbd.lastItemId = lastItemId;
+      mbd.lastChangeId = lastChangeId;
+      mbd.lastChangeDate = lastChangeDate;
+      mbd.lastWriteDate = lastWriteDate;
+      mbd.recentMessages = recentMessages;
+      mbd.trackSync = trackSync;
+      mbd.trackImap = trackImap;
+      if (configKeys != null) {
+        mbd.configKeys = new HashSet<>(configKeys);
+      }
+      mbd.version = version;
+      mbd.itemcacheCheckpoint = itemcacheCheckpoint;
+      return mbd;
+    }
+  }
+
+  static final class IndexItemEntry {
+    final List<IndexDocument> documents;
+    final MailItem item;
+
+    IndexItemEntry(MailItem item, List<IndexDocument> docs) {
+      this.item = item;
+      this.documents = docs;
+    }
+
+    @Override
+    public String toString() {
+      return MoreObjects.toStringHelper(this).add("id", item.getId()).toString();
+    }
+  }
+
+  final class MailboxChange {
+    private static final int NO_CHANGE = -1;
+
+    long timestamp = System.currentTimeMillis();
+    int depth = 0;
+    boolean active;
+    DbConnection conn = null;
+    RedoableOp recorder = null;
+    List<IndexItemEntry> indexItems = new ArrayList<>();
+    ItemCache itemCache = null;
+    OperationContext octxt = null;
+    TargetConstraint tcon = null;
+
+    Integer sync = null;
+    Boolean imap = null;
+    long size = NO_CHANGE;
+    int itemId = NO_CHANGE;
+    int changeId = NO_CHANGE;
+    int contacts = NO_CHANGE;
+    int accessed = NO_CHANGE;
+    int recent = NO_CHANGE;
+    Pair<String, Metadata> config = null;
+
+    PendingLocalModifications dirty = new PendingLocalModifications();
+    final List<Object> otherDirtyStuff = new LinkedList<>();
+    PendingDelete deletes = null;
+    private boolean writeChange;
+
+    MailboxChange() {}
+
+    MailboxOperation getOperation() {
+      if (recorder != null) {
+        return recorder.getOperation();
+      }
+      return null;
+    }
+
+    void setTimestamp(long millis) {
+      if (depth == 1) {
+        timestamp = millis;
+      }
+    }
+
+    void startChange(String caller, OperationContext ctxt, RedoableOp op, boolean write) {
+      active = true;
+      if (depth++ == 0) {
+        octxt = ctxt;
+        recorder = op;
+        this.writeChange = write;
+        ZimbraLog.mailbox.debug("beginning operation: %s", caller);
+      } else {
+        assert (!write || writeChange); // if this call is a
+        // write, the first one
+        // must be a write
+        ZimbraLog.mailbox.debug("  increasing stack depth to %d (%s)", depth, caller);
+      }
+    }
+
+    boolean endChange() {
+      if (ZimbraLog.mailbox.isDebugEnabled()) {
+        if (depth <= 1) {
+          ZimbraLog.mailbox.debug(
+              "ending operation %s", recorder == null ? "" : recorder.getClass().getSimpleName());
+        } else {
+          ZimbraLog.mailbox.debug("  decreasing stack depth to %d", depth - 1);
+        }
+      }
+      return (--depth == 0);
+    }
+
+    boolean isActive() {
+      return active;
+    }
+
+    DbConnection getConnection() throws ServiceException {
+      if (conn == null) {
+        conn = DbPool.getConnection(Mailbox.this);
+        ZimbraLog.mailbox.debug("  fetching new DB connection");
+      }
+      return conn;
+    }
+
+    RedoableOp getRedoPlayer() {
+      return (octxt == null ? null : octxt.getPlayer());
+    }
+
+    RedoableOp getRedoRecorder() {
+      return recorder;
+    }
+
+    /** Add an item to the list of things to be indexed at the end of the current transaction */
+    void addIndexItem(IndexItemEntry item) {
+      indexItems.add(item);
+    }
+
+    void addPendingDelete(PendingDelete info) {
+      if (deletes == null) {
+        deletes = info;
+      } else {
+        deletes.add(info);
+      }
+    }
+
+    boolean isMailboxRowDirty(MailboxData data) {
+      if (recent != NO_CHANGE || size != NO_CHANGE || contacts != NO_CHANGE) {
+        return true;
+      }
+      if (itemId != NO_CHANGE
+          && itemId / DbMailbox.ITEM_CHECKPOINT_INCREMENT
+              > data.lastItemId / DbMailbox.ITEM_CHECKPOINT_INCREMENT) {
+        return true;
+      }
+      return changeId != NO_CHANGE
+          && changeId / DbMailbox.CHANGE_CHECKPOINT_INCREMENT
+              > data.lastChangeId / DbMailbox.CHANGE_CHECKPOINT_INCREMENT;
+    }
+
+    void reset() {
+      DbPool.quietClose(conn);
+      this.active = false;
+      this.conn = null;
+      this.octxt = null;
+      this.tcon = null;
+      this.imap = null;
+      this.depth = 0;
+      this.size = NO_CHANGE;
+      this.changeId = NO_CHANGE;
+      this.itemId = NO_CHANGE;
+      this.contacts = NO_CHANGE;
+      this.accessed = NO_CHANGE;
+      this.recent = NO_CHANGE;
+      this.sync = null;
+      this.config = null;
+      this.deletes = null;
+      this.itemCache = null;
+      this.indexItems.clear();
+      this.dirty.clear();
+      this.otherDirtyStuff.clear();
+      threadChange.remove();
+
+      ZimbraLog.mailbox.debug("clearing change");
+    }
+
+    boolean hasChanges() {
+      if (sync != null) {
+        return true;
+      } else if (imap != null) {
+        return true;
+      } else if (size != MailboxChange.NO_CHANGE) {
+        return true;
+      } else if (itemId != MailboxChange.NO_CHANGE) {
+        return true;
+      } else if (contacts != MailboxChange.NO_CHANGE) {
+        return true;
+      } else if (changeId != MailboxChange.NO_CHANGE /*&& changeId > mData.lastChangeId*/) {
+        return true;
+      } else if (accessed != MailboxChange.NO_CHANGE) {
+        return true;
+      } else if (recent != MailboxChange.NO_CHANGE) {
+        return true;
+      } else if (config != null) {
+        return true;
+      } else return deletes != null;
+    }
+  }
+
+  static class FolderCache {
+    private final Map<Integer, Folder> mapById;
+    private final Map<String, Folder> mapByUuid;
+
+    FolderCache() {
+      mapById = new ConcurrentHashMap<>();
+      mapByUuid = new ConcurrentHashMap<>();
+    }
+
+    void put(Folder folder) {
+      mapById.put(folder.getId(), folder);
+      if (folder.getUuid() != null) {
+        mapByUuid.put(folder.getUuid(), folder);
+      }
+    }
+
+    Folder get(int id) {
+      return mapById.get(id);
+    }
+
+    Folder get(String uuid) {
+      return mapByUuid.get(uuid);
+    }
+
+    void remove(Folder folder) {
+      Folder removed = mapById.remove(folder.getId());
+      if (removed != null) {
+        String uuid = removed.getUuid();
+        if (uuid != null) {
+          mapByUuid.remove(uuid);
+        }
+      }
+    }
+
+    Collection<Folder> values() {
+      return mapById.values();
+    }
+
+    int size() {
+      return mapById.size();
+    }
+
+    FolderCache makeCopy() throws ServiceException {
+      FolderCache copy = new FolderCache();
+      for (Folder folder : values()) {
+        MailItem.UnderlyingData data = folder.getUnderlyingData().clone();
+        data.setFlag(Flag.FlagInfo.UNCACHED);
+        data.metadata = folder.encodeMetadata().toString();
+        copy.put((Folder) MailItem.constructItem(folder.getMailbox(), data));
+      }
+      for (Folder folder : copy.values()) {
+        Folder parent = copy.get(folder.getFolderId());
+        if (parent != null) {
+          parent.addChild(folder, false);
+        }
+      }
+      return copy;
+    }
+  }
+
+  private static class ItemCache {
+    private final Map<Integer /* id */, MailItem> mapById;
+    private final Map<String /* uuid */, Integer /* id */> uuid2id;
+    private final Mailbox mbox;
+
+    ItemCache(Mailbox mbox) {
+      mapById =
+          new ConcurrentLinkedHashMap.Builder<Integer, MailItem>()
+              .maximumWeightedCapacity(MAX_ITEM_CACHE_WITH_LISTENERS)
+              .build();
+      uuid2id = new ConcurrentHashMap<>(MAX_ITEM_CACHE_WITH_LISTENERS);
+      this.mbox = mbox;
+    }
+
+    void put(MailItem item) {
+      int id = item.getId();
+      mapById.put(id, item);
+      String uuid = item.getUuid();
+      if (uuid != null) {
+        uuid2id.put(uuid, id);
+      }
+    }
+
+    MailItem get(int id) {
+      return mapById.get(id);
+    }
+
+    MailItem get(String uuid) {
+      // Always fetch item from mapById map to preserve LRU's access time ordering.
+      Integer id = uuid2id.get(uuid);
+      return id != null ? mapById.get(id) : null;
+    }
+
+    MailItem remove(MailItem item) {
+      return remove(item.getId());
+    }
+
+    MailItem remove(int id) {
+      MailItem removed = mapById.remove(id);
+      if (removed != null) {
+        String uuid = removed.getUuid();
+        if (uuid != null) {
+          uuid2id.remove(uuid);
+        }
+      }
+      return removed;
+    }
+
+    boolean contains(MailItem item) {
+      return mapById.containsKey(item.getId());
+    }
+
+    Collection<MailItem> values() {
+      return mapById.values();
+    }
+
+    int size() {
+      return mapById.size();
+    }
+
+    void clear() {
+      mapById.clear();
+      uuid2id.clear();
+    }
+  }
+
+  // This class handles all the indexing internals for the Mailbox
+  public final MailboxIndex index;
+  public final MailboxLock lock;
+
+  /**
+   * Bug: 94985 - Only allow one large empty folder operation to run at a time to reduce the danger
+   * of having too many expensive operations running concurrently
+   */
+  final ReentrantLock emptyFolderOpLock = new ReentrantLock();
+
+  // TODO: figure out correct caching strategy
+  private static final int MAX_ITEM_CACHE_WITH_LISTENERS =
+      LC.zimbra_mailbox_active_cache.intValue();
+  private static final int MAX_ITEM_CACHE_WITHOUT_LISTENERS =
+      LC.zimbra_mailbox_inactive_cache.intValue();
+  private static final int MAX_ITEM_CACHE_FOR_GALSYNC_MAILBOX =
+      LC.zimbra_mailbox_galsync_cache.intValue();
+  private static final int MAX_MSGID_CACHE = 10;
+
+  private final int mId;
+  private final MailboxData mData;
+  private final ThreadLocal<MailboxChange> threadChange = new ThreadLocal<>();
+  private final List<Session> mListeners = new CopyOnWriteArrayList<>();
+
+  FolderCache mFolderCache;
+  Map<Object, Tag> mTagCache;
+  private SoftReference<ItemCache> mItemCache = new SoftReference<>(null);
+  final Map<String, Integer> mConvHashes =
+      new ConcurrentLinkedHashMap.Builder<String, Integer>()
+          .maximumWeightedCapacity(MAX_MSGID_CACHE)
+          .build();
+  final Map<String, Integer> mSentMessageIDs =
+      new ConcurrentLinkedHashMap.Builder<String, Integer>()
+          .maximumWeightedCapacity(MAX_MSGID_CACHE)
+          .build();
+
+  private MailboxMaintenance maintenance;
+  private volatile boolean open = false;
+  private boolean galSyncMailbox = false;
+  private volatile boolean requiresWriteLock = true;
+
+  protected Mailbox(MailboxData data) {
+    mId = data.id;
+    mData = data;
+    mData.lastChangeDate = System.currentTimeMillis();
+    index = new MailboxIndex(this);
+    // version init done in open()
+    // index init done in open()
+    lock = new MailboxLock(data.accountId, this);
+  }
+
+  public void setGalSyncMailbox(boolean galSyncMailbox) {
+    this.galSyncMailbox = galSyncMailbox;
+  }
+
+  public boolean isGalSyncMailbox() {
+    return galSyncMailbox;
+  }
+
+  boolean isOpen() {
+    return open;
+  }
+
+  MailboxChange currentChange() {
+    MailboxChange change = threadChange.get();
+    if (change == null) {
+      change = new MailboxChange();
+      threadChange.set(change);
+    }
+    return change;
+  }
+
+  boolean requiresWriteLock() {
+    return requiresWriteLock;
+  }
+
+  /**
+   * Called by the MailboxManager before returning the mailbox, this function makes sure the Mailbox
+   * is ready to use (index initialized, version check, etc etc).
+   *
+   * <p>Any mailbox-open steps that require I/O should be done in this API and not in the Mailbox
+   * constructor since the Mailbox constructor can conceivably be run twice in a race (even though
+   * the MailboxManager makes sure only one instance of a particular mailbox "wins").
+   *
+   * @return TRUE if we did some work (this was the mailbox's first open) or FALSE if mailbox was
+   *     already opened
+   * @throws ServiceException
+   */
+  boolean open() throws ServiceException {
+    if (open) { // already opened
+      return false;
+    }
+
+    lock.lock();
+    try {
+      if (open) { // double checked locking
+        return false;
+      }
+
+      index.open(); // init the index
+
+      if (mData.version == null) {
+        // if we've just initialized() the mailbox, then the version will
+        // be set in the config, but it won't be comitted yet -- and unfortunately
+        // getConfig() won't return us the proper value in this case....so just
+        // use the local mVersion value if it is already set (that's the case
+        // if we are initializing a new mailbox) and otherwise we'll read the
+        // mailbox version from config
+        Metadata md = getConfig(null, MailboxVersion.MD_CONFIG_VERSION);
+        mData.version = MailboxVersion.fromMetadata(md);
+      }
+
+      // sanity-check the mailbox version
+      if (mData.version.tooHigh()) {
+        throw ServiceException.FAILURE(
+            "invalid mailbox version: " + mData.version + " (too high)", null);
+      }
+
+      // done!
+      return open = true;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Returns the server-local numeric ID for this mailbox. To get a system-wide, persistent unique
+   * identifier for the mailbox, use {@link #getAccountId()}.
+   */
+  public int getId() {
+    return mId;
+  }
+
+  /** Returns which MBOXGROUP<N> database this mailbox is homed in. */
+  public int getSchemaGroupId() {
+    return mData.schemaGroupId;
+  }
+
+  /**
+   * Returns the ID of this mailbox's Account.
+   *
+   * @see #getAccount()
+   */
+  @Override
+  public String getAccountId() {
+    return mData.accountId;
+  }
+
+  Account getAccount() throws ServiceException {
+    return Provisioning.getInstance().getAccountByMailbox(this);
+  }
+
+  /** Retuns the ID of the volume this <tt>Mailbox</tt>'s index lives on. */
+  public short getIndexVolume() {
+    return mData.indexVolumeId;
+  }
+
+  /**
+   * Returns the mailbox maintenance context if this mailbox is under maintenance, otherwise null.
+   */
+  public MailboxMaintenance getMaintenance() {
+    return maintenance;
+  }
+
+  /**
+   * Returns a {@link MailSender} object that can be used to send mail using the DataSource SMTP
+   * settings
+   */
+  public MailSender getDataSourceMailSender(DataSource ds, boolean isCalMessage)
+      throws ServiceException {
+    MailSender sender = new MailSender();
+    sender.setTrackBadHosts(true);
+    sender.setSession(ds);
+    sender.setCalendarMode(isCalMessage);
+    return sender;
+  }
+
+  /**
+   * Returns a {@link MailSender} object that can be used to send mail, save a copy to the Sent
+   * folder, etc.
+   */
+  public MailSender getMailSender() throws ServiceException {
+    MailSender sender = new MailSender();
+    sender.setTrackBadHosts(true);
+
+    // Set the SMTP session properties on MailSender, so
+    // that we don't require the caller to set them on
+    // the message.
+    sender.setSession(getAccount());
+
+    return sender;
+  }
+
+  /**
+   * Returns a {@link MailSender} object based on specific domain properties that can be used to
+   * send mails.
+   *
+   * @param domain {@link com.zimbra.cs.account.Domain} to get needed properties
+   * @return {@link MailSender} object
+   * @throws ServiceException if unable to get SMTP session for the current domain
+   * @author Yuliya Aheeva
+   * @since 23.5.0
+   */
+  public MailSender getMailSender(Domain domain) throws ServiceException {
+    MailSender sender = new MailSender();
+    sender.setTrackBadHosts(true);
+    sender.setSession(domain);
+
+    return sender;
+  }
+
+  /**
+   * Returns the list of all <code>Mailbox</code> listeners of a given type. Returns all listeners
+   * when the passed-in type is <tt>null</tt>.
+   */
+  public List<Session> getListeners(Session.Type stype) {
+    if (mListeners.isEmpty()) {
+      return Collections.emptyList();
+    } else if (stype == null) {
+      return new ArrayList<>(mListeners);
+    }
+
+    List<Session> sessions = new ArrayList<>(mListeners.size());
+    for (Session s : mListeners) {
+      if (s.getType() == stype) {
+        sessions.add(s);
+      }
+    }
+    return sessions;
+  }
+
+  boolean hasSoapListeners() {
+    for (Session s : mListeners) {
+      if (s.getType() == Session.Type.SOAP) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Loookup a {@link Session} in the set of listeners on this mailbox. */
+  public Session getListener(String sessionId) {
+    if (sessionId != null) {
+      for (Session session : mListeners) {
+        if (sessionId.equals(session.getSessionId())) {
+          return session;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Adds a {@link Session} to the set of listeners notified on Mailbox changes.
+   *
+   * @param session The Session registering for notifications.
+   * @throws ServiceException If the mailbox is in maintenance mode.
+   */
+  public void addListener(Session session) throws ServiceException {
+    if (session == null) {
+      return;
+    }
+    assert (session.getSessionId() != null);
+    lock.lock();
+    try {
+      if (maintenance != null) {
+        throw MailServiceException.MAINTENANCE(mId);
+      }
+      if (!mListeners.contains(session)) {
+        mListeners.add(session);
+      }
+    } finally {
+      lock.release();
+    }
+
+    ZimbraLog.mailbox.debug("adding listener: %s", session);
+  }
+
+  /**
+   * Removes a {@link Session} from the set of listeners notified on Mailbox changes.
+   *
+   * @param session The listener to deregister for notifications.
+   */
+  public void removeListener(Session session) {
+    lock.lock();
+    mListeners.remove(session);
+    lock.release();
+
+    if (ZimbraLog.mailbox.isDebugEnabled()) {
+      ZimbraLog.mailbox.debug("clearing listener: " + session);
+    }
+  }
+
+  /**
+   * Cleans up and disconnects all {@link Session}s listening for notifications on this Mailbox.
+   *
+   * @see SessionCache#clearSession(Session)
+   */
+  private void purgeListeners() {
+    ZimbraLog.mailbox.debug("purging listeners");
+
+    for (Session session : mListeners) {
+      SessionCache.clearSession(session);
+    }
+    // this may be redundant, as Session.doCleanup should dequeue
+    //   the listener, but empty the list here just to be sure
+    mListeners.clear();
+  }
+
+  /**
+   * Returns whether the server is keeping track of message deletes (etc.) for sync clients. By
+   * default, sync tracking is off.
+   *
+   * @see #getSyncCutoff
+   * @see #beginTrackingSync
+   */
+  boolean isTrackingSync() {
+    return getSyncCutoff() > 0;
+  }
+
+  /**
+   * Returns the smallest change number that can be used as a sync token. If sync tracking is off,
+   * returns {@code 0}.
+   *
+   * @see #beginTrackingSync
+   */
+  public int getSyncCutoff() {
+    return currentChange().sync == null ? mData.trackSync : currentChange().sync;
+  }
+
+  /**
+   * Returns whether the server is keeping track of message moves for imap clients. By default, imap
+   * tracking is off.
+   *
+   * @see #beginTrackingImap
+   */
+  public boolean isTrackingImap() {
+    return currentChange().imap == null ? mData.trackImap : currentChange().imap;
+  }
+
+  /**
+   * Returns the operation timestamp as a UNIX int with 1-second resolution. This time is set at the
+   * start of the Mailbox transaction and should match the <tt>long</tt> returned by {@link
+   * #getOperationTimestampMillis}.
+   */
+  public int getOperationTimestamp() {
+    return (int) (currentChange().timestamp / 1000L);
+  }
+
+  /**
+   * Returns the operation timestamp as a Java long with full millisecond resolution. This time is
+   * set at the start of the Mailbox transaction and should match the <tt>int</tt> returned by
+   * {@link #getOperationTimestamp}.
+   */
+  public long getOperationTimestampMillis() {
+    return currentChange().timestamp;
+  }
+
+  /**
+   * Returns the timestamp of the last committed mailbox change. Note that this time is not
+   * persisted across server restart.
+   */
+  public long getLastChangeDate() {
+    return mData.lastChangeDate;
+  }
+
+  public int getItemcacheCheckpoint() {
+    return mData.itemcacheCheckpoint;
+  }
+
+  /**
+   * Returns the change sequence number for the most recent transaction. This will be either the
+   * change number for the current transaction or, if no database changes have yet been made in this
+   * transaction, the sequence number for the last committed change.
+   *
+   * @see #getOperationChangeID
+   */
+  @Override
+  public int getLastChangeID() {
+    return currentChange().changeId == MailboxChange.NO_CHANGE
+        ? mData.lastChangeId
+        : Math.max(mData.lastChangeId, currentChange().changeId);
+  }
+
+  private void setOperationChangeID(int changeFromRedo) throws ServiceException {
+    if (currentChange().changeId != MailboxChange.NO_CHANGE) {
+      if (currentChange().changeId == changeFromRedo) {
+        return;
+      }
+      throw ServiceException.FAILURE("cannot specify change ID after change is in progress", null);
+    }
+
+    int lastId = getLastChangeID();
+    int nextId = (changeFromRedo == ID_AUTO_INCREMENT ? lastId + 1 : changeFromRedo);
+
+    // need to keep the current change ID regardless of whether it's a highwater mark
+    currentChange().changeId = nextId;
+  }
+
+  /**
+   * Returns the change sequence number for the current transaction. If a change number has not yet
+   * been assigned to the transaction, assigns one.
+   *
+   * <p>Every write to the database is assigned a monotonically-increasing (though not necessarily
+   * gap-free) change number. All writes in a single transaction receive the same change number.
+   * This change number is persisted as <tt>MAIL_ITEM.MOD_METADATA</tt> in all non-delete cases, as
+   * <tt>MAIL_ITEM.MOD_CONTENT</tt> for any items that were created or had their "content" modified,
+   * and as <tt>TOMBSTONE.SEQUENCE</tt> for hard deletes.
+   */
+  public int getOperationChangeID() throws ServiceException {
+    if (currentChange().changeId == MailboxChange.NO_CHANGE) {
+      setOperationChangeID(ID_AUTO_INCREMENT);
+    }
+    return currentChange().changeId;
+  }
+
+  /**
+   * @return whether the object has changed more recently than the client knows about
+   */
+  boolean checkItemChangeID(MailItem item) throws ServiceException {
+    if (item == null) {
+      return true;
+    }
+    return checkItemChangeID(item.getModifiedSequence(), item.getSavedSequence());
+  }
+
+  public boolean checkItemChangeID(int modMetadata, int modContent) throws ServiceException {
+    if (currentChange().octxt == null || currentChange().octxt.change < 0) {
+      return true;
+    }
+    OperationContext octxt = currentChange().octxt;
+    if (octxt.changetype == OperationContext.CHECK_CREATED && modContent > octxt.change) {
+      return false;
+    } else if (octxt.changetype == OperationContext.CHECK_MODIFIED && modMetadata > octxt.change) {
+      throw MailServiceException.MODIFY_CONFLICT();
+    }
+    return true;
+  }
+
+  /**
+   * Returns the last id assigned to an item successfully created in the mailbox. On startup, this
+   * value will be rounded up to the nearest 100, so there may be gaps in the set of IDs actually
+   * assigned.
+   *
+   * @see MailItem#getId()
+   * @see DbMailbox#ITEM_CHECKPOINT_INCREMENT
+   */
+  public int getLastItemId() {
+    return currentChange().itemId == MailboxChange.NO_CHANGE
+        ? mData.lastItemId
+        : currentChange().itemId;
+  }
+
+  // Don't make this method package-visible.  Keep it private.
+  //   idFromRedo: specific ID value to use during redo execution, or ID_AUTO_INCREMENT
+  int getNextItemId(int idFromRedo) {
+    int lastId = getLastItemId();
+    int nextId = idFromRedo == ID_AUTO_INCREMENT ? lastId + 1 : idFromRedo;
+
+    if (nextId > lastId) {
+      currentChange().itemId = nextId;
+    }
+    return nextId;
+  }
+
+  public interface ItemIdGetter {
+    int get();
+  }
+
+  /** Wrapper for getNextItemId method - should only be used within a transaction */
+  class NextItemIdGetter implements ItemIdGetter {
+    @Override
+    public int get() {
+      if (!currentChange().isActive()) {
+        ZimbraLog.mailbox.info(
+            "NextItemIdGetter used when not in transaction! %s", ZimbraLog.getStackTrace(10));
+        return 0;
+      }
+      return getNextItemId(ID_AUTO_INCREMENT);
+    }
+  }
+
+  TargetConstraint getOperationTargetConstraint() {
+    return currentChange().tcon;
+  }
+
+  void setOperationTargetConstraint(TargetConstraint tcon) {
+    currentChange().tcon = tcon;
+  }
+
+  public OperationContext getOperationContext() {
+    return currentChange().active ? currentChange().octxt : null;
+  }
+
+  RedoableOp getRedoRecorder() {
+    return currentChange().recorder;
+  }
+
+  /**
+   * Returns the {@link Account} for the authenticated user for the transaction. Returns
+   * <tt>null</tt> if none was supplied in the transaction's {@link OperationContext} or if the
+   * authenticated user is the same as the <tt>Mailbox</tt>'s owner.
+   */
+  Account getAuthenticatedAccount() {
+    Account authuser = null;
+    if (currentChange().active && currentChange().octxt != null) {
+      authuser = currentChange().octxt.getAuthenticatedUser();
+    }
+    // XXX if the current authenticated user is the owner, it will return null.
+    // later on in Folder.checkRights(), the same assumption is used to validate
+    // the access.
+    if (authuser != null && authuser.getId().equals(getAccountId())) {
+      authuser = null;
+    }
+    return authuser;
+  }
+
+  /**
+   * Returns whether the authenticated user for the transaction is using any admin privileges they
+   * might have. Admin users not using privileges are exactly like any other user and cannot access
+   * any folder they have not explicitly been granted access to.
+   *
+   * @see #getAuthenticatedAccount()
+   */
+  boolean isUsingAdminPrivileges() {
+    return currentChange().active
+        && currentChange().octxt != null
+        && currentChange().octxt.isUsingAdminPrivileges();
+  }
+
+  /**
+   * Returns whether the authenticated user has full access to this <tt>Mailbox</tt>. The following
+   * users have full access:
+   *
+   * <ul>
+   *   <li>the mailbox's owner
+   *   <li>all global admin accounts (if using admin privileges)
+   *   <li>appropriate domain admins (if using admin privileges)
+   * </ul>
+   *
+   * @see #getAuthenticatedAccount()
+   * @see #isUsingAdminPrivileges()
+   */
+  boolean hasFullAccess() throws ServiceException {
+    Account authuser = getAuthenticatedAccount();
+    // XXX: in Mailbox, authuser is set to null if authuser == owner.
+    if (authuser == null || getAccountId().equals(authuser.getId())) {
+      return true;
+    }
+    if (currentChange().active && currentChange().octxt != null) {
+      return AccessManager.getInstance()
+          .canAccessAccount(authuser, getAccount(), isUsingAdminPrivileges());
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether the authenticated user in the given op context has full access to this
+   * <tt>Mailbox</tt>. The following users have full access:
+   *
+   * <ul>
+   *   <li>the mailbox's owner
+   *   <li>all global admin accounts (if using admin privileges)
+   *   <li>appropriate domain admins (if using admin privileges)
+   * </ul>
+   */
+  public boolean hasFullAccess(OperationContext octxt) throws ServiceException {
+    Account authuser = octxt != null ? octxt.getAuthenticatedUser() : null;
+    // XXX: in Mailbox, authuser is set to null if authuser == owner.
+    if (authuser == null || getAccountId().equals(authuser.getId())) {
+      return true;
+    }
+    return AccessManager.getInstance()
+        .canAccessAccount(authuser, getAccount(), octxt.isUsingAdminPrivileges());
+  }
+
+  /**
+   * Returns true if the authenticated user has admin privileges over this <tt>Mailbox</tt>. Such
+   * users include:
+   *
+   * <ul>
+   *   <li>all global admin accounts (if using admin privileges)
+   *   <li>appropriate domain admins (if using admin privileges)
+   * </ul>
+   */
+  public boolean hasFullAdminAccess(OperationContext octxt) throws ServiceException {
+    return octxt == null || (octxt.isUsingAdminPrivileges() && hasFullAccess(octxt));
+  }
+
+  /** Returns the total (uncompressed) size of the mailbox's contents. */
+  @Override
+  public long getSize() {
+    return getMailItemsSize();
+  }
+
+  /** Returns only the mailbox size without the addictional size */
+  public long getMailItemsSize() {
+    return (currentChange().size == MailboxChange.NO_CHANGE ? mData.size : currentChange().size);
+  }
+
+  /** change the current size of the mailbox */
+  void updateSize(long delta) throws ServiceException {
+    updateSize(delta, true);
+  }
+
+  void updateSize(long delta, boolean checkQuota) throws ServiceException {
+    if (delta == 0) {
+      return;
+    }
+
+    long size = getEffectiveSize(delta);
+    final boolean addingMessage = delta > 0;
+    if (addingMessage && checkQuota) {
+      checkSizeChangeOnAddOperation(size);
+    }
+
+    if (!addingMessage) {
+      var acct = getAccount();
+      QuotaCheckSingleton.getInstance().onDeleteMessage(acct, size);
+    }
+
+    currentChange().dirty.recordModified(this, Change.SIZE);
+    currentChange().size = size;
+  }
+
+  public void checkSizeChangeOnAddOperation(long newTotalMailboxUsage) throws ServiceException {
+    Account acct = getAccount();
+    QuotaCheckSingleton.getInstance().onAddMessage(acct, newTotalMailboxUsage);
+  }
+
+  long getEffectiveSize(long delta) {
+    // if we go negative, that's OK! just pretend we're at 0.
+    return Math.max(
+        0,
+        (currentChange().size == MailboxChange.NO_CHANGE ? mData.size : currentChange().size)
+            + delta);
+  }
+
+  /**
+   * Returns the last time that the mailbox had a write op caused by a SOAP session. This value is
+   * written both right after the session's first write op as well as right after the session
+   * expires.
+   *
+   * @see #recordLastSoapAccessTime(long)
+   */
+  public long getLastSoapAccessTime() {
+    lock.lock(false);
+    try {
+      long lastAccess =
+          (currentChange().accessed == MailboxChange.NO_CHANGE
+                  ? mData.lastWriteDate
+                  : currentChange().accessed)
+              * 1000L;
+      for (Session s : mListeners) {
+        if (s instanceof SoapSession) {
+          lastAccess = Math.max(lastAccess, ((SoapSession) s).getLastWriteAccessTime());
+        }
+      }
+      return lastAccess;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Records the last time that the mailbox had a write op caused by a SOAP session. This value is
+   * written both right after the session's first write op as well as right after the session
+   * expires.
+   *
+   * @see #getLastSoapAccessTime()
+   */
+  public void recordLastSoapAccessTime(long time) throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("recordLastSoapAccessTime", null);
+      if (time > mData.lastWriteDate) {
+        currentChange().accessed = (int) (time / 1000);
+        DbMailbox.recordLastSoapAccess(this);
+      }
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Returns the number of "recent" messages in the mailbox. A message is considered "recent" if (a)
+   * it's not a draft or a sent message, and (b) it was added since the last write operation
+   * associated with any SOAP session.
+   */
+  public int getRecentMessageCount() {
+    return currentChange().recent == MailboxChange.NO_CHANGE
+        ? mData.recentMessages
+        : currentChange().recent;
+  }
+
+  /**
+   * Resets the mailbox's "recent message count" to 0. A message is considered "recent" if: (a) it's
+   * not a draft or a sent message, and (b) it was added since the last write operation associated
+   * with any SOAP session.
+   */
+  public void resetRecentMessageCount(OperationContext octxt) throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("resetRecentMessageCount", octxt);
+      if (getRecentMessageCount() != 0) {
+        currentChange().recent = 0;
+      }
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public void refreshMailbox(OperationContext octxt) throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("refreshMailboxStats", octxt);
+      // begin transaction would refresh the mailbox.
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Returns the number of contacts currently in the mailbox.
+   *
+   * @see #updateContactCount(int)
+   */
+  public int getContactCount() {
+    return currentChange().contacts == MailboxChange.NO_CHANGE
+        ? mData.contacts
+        : currentChange().contacts;
+  }
+
+  /**
+   * Updates the count of contacts currently in the mailbox. The administrator can place a limit on
+   * a user's contact count by setting the <tt>zimbraContactMaxNumEntries</tt> COS attribute.
+   * Contacts in the Trash still count against this quota.
+   *
+   * @param delta The change in contact count, negative to decrease.
+   * @throws ServiceException The following error codes are possible:
+   *     <ul>
+   *       <li><tt>mail.TOO_MANY_CONTACTS</tt> - if the user's contact quota would be exceeded
+   *     </ul>
+   */
+  void updateContactCount(int delta) throws ServiceException {
+    if (delta == 0) {
+      return;
+    }
+    // if we go negative, that's OK! just pretend we're at 0.
+    currentChange().contacts =
+        Math.max(
+            0,
+            (currentChange().contacts == MailboxChange.NO_CHANGE
+                    ? mData.contacts
+                    : currentChange().contacts)
+                + delta);
+
+    if (delta < 0) {
+      return;
+    }
+    int quota = getAccount().getContactMaxNumEntries();
+    if (quota != 0 && currentChange().contacts > quota) {
+      throw MailServiceException.TOO_MANY_CONTACTS(quota);
+    }
+  }
+
+  /**
+   * Adds the item to the current change's list of items created during the transaction.
+   *
+   * @param item The created item.
+   */
+  void markItemCreated(MailItem item) {
+    currentChange().dirty.recordCreated(item);
+  }
+
+  /**
+   * Adds the item to the current change's list of items deleted during the transaction.
+   *
+   * @param item The item being deleted.
+   */
+  void markItemDeleted(MailItem item) {
+    MailItem itemSnapshot = null;
+    try {
+      itemSnapshot = item.snapshotItem();
+    } catch (ServiceException e) {
+      ZimbraLog.mailbox.warn("could not snapshot to-be-deleted item", e);
+    }
+    if (itemSnapshot == null) {
+      markItemDeleted(item.getType(), item.getId(), item.getFolderId());
+    } else {
+      currentChange().dirty.recordDeleted(itemSnapshot);
+    }
+  }
+
+  /**
+   * Adds the item to the current change's list of items deleted during the transaction.
+   *
+   * @param type item type
+   * @param itemId The id of the item being deleted.
+   */
+  void markItemDeleted(MailItem.Type type, int itemId, int folderId) {
+    currentChange().dirty.recordDeleted(mData.accountId, itemId, folderId, type);
+  }
+
+  /**
+   * Adds the items to the current change's list of items deleted during the transaction.
+   *
+   * @param idlist The ids of the items being deleted.
+   */
+  void markItemDeleted(TypedIdList idlist) {
+    currentChange().dirty.recordDeleted(mData.accountId, idlist);
+  }
+
+  /**
+   * Adds the item to the current change's list of items modified during the transaction.
+   *
+   * @param item The modified item.
+   * @param reason The bitmask describing the modified item properties.
+   * @see com.zimbra.cs.session.PendingModifications.Change
+   */
+  void markItemModified(MailItem item, int reason) throws ServiceException {
+    if (item.inDumpster() && (reason != Change.METADATA)) {
+      throw MailServiceException.IMMUTABLE_OBJECT(item.getId());
+    }
+    currentChange().dirty.recordModified(item, reason);
+  }
+
+  /**
+   * Returns whether the given item has been marked dirty for a particular reason during the current
+   * transaction. Outside of a transaction, this method will return {@code false}.
+   *
+   * @param item The {@code MailItem} we're interested in.
+   * @param how A bitmask of {@link Change} "why" flags (e.g. {@code Change#MODIFIED_FLAGS}).
+   * @see Change
+   */
+  public boolean isItemModified(MailItem item, int how) {
+    PendingLocalModifications dirty = currentChange().dirty;
+    if (!dirty.hasNotifications()) {
+      return false;
+    }
+    PendingLocalModifications.ModificationKey mkey =
+        new PendingLocalModifications.ModificationKey(item);
+    if (dirty.created != null && dirty.created.containsKey(mkey)) {
+      return true;
+    }
+    Change chg = dirty.modified == null ? null : dirty.modified.get(mkey);
+    return chg != null && (chg.why & how) != 0;
+  }
+
+  /**
+   * Adds the object to the current change's list of non-{@link MailItem} objects affected during
+   * the transaction. Among these "dirty" items can be:
+   *
+   * <ul>
+   *   <li>The {@link Blob} or {@link MailboxBlob} for a newly-created file.
+   *   <li>The {@link PendingDelete} holding blobs and index entries to be cleaned up after a {@link
+   *       MailItem#deletes}.
+   *   <li>The SHA1 hash of a conversation's subject stored in {@link #mConvHashes}.
+   * </ul>
+   *
+   * @param obj The relevant object.
+   * @see #commitCache(Mailbox.MailboxChange)
+   * @see #rollbackCache(Mailbox.MailboxChange)
+   */
+  void markOtherItemDirty(Object obj) {
+    if (obj instanceof PendingDelete) {
+      currentChange().addPendingDelete((PendingDelete) obj);
+    } else {
+      currentChange().otherDirtyStuff.add(obj);
+    }
+  }
+
+  public DbConnection getOperationConnection() throws ServiceException {
+    if (!currentChange().isActive()) {
+      throw ServiceException.FAILURE(
+          "cannot fetch Connection outside transaction", new Exception());
+    }
+    return currentChange().getConnection();
+  }
+
+  private void setOperationConnection(DbConnection conn) throws ServiceException {
+    if (!currentChange().isActive()) {
+      throw ServiceException.FAILURE("cannot set Connection outside transaction", new Exception());
+    } else if (conn == null) {
+      return;
+    } else if (currentChange().conn != null) {
+      throw ServiceException.FAILURE(
+          "cannot set Connection for in-progress transaction", new Exception());
+    }
+    currentChange().conn = conn;
+  }
+
+  /**
+   * Puts the Mailbox into maintenance mode. As a side effect, disconnects any {@link Session}s
+   * listening on this {@link Mailbox} and flushes all changes to the search index of this {@link
+   * Mailbox}.
+   *
+   * @return A new {@link MailboxManager.MaintenanceContext} token for use in a subsequent call to
+   *     {@link MailboxManager#endMaintenance(MailboxManager.MaintenanceContext, boolean, boolean)}.
+   * @throws ServiceException MailServiceException.MAINTENANCE if the {@link Mailbox} is already in
+   *     maintenance mode.
+   */
+  MailboxMaintenance beginMaintenance() throws ServiceException {
+    lock.lock();
+    try {
+      if (maintenance != null) {
+        maintenance.startInnerMaintenance();
+        ZimbraLog.mailbox.info("already in maintenance, nesting access for mailboxId %d", getId());
+        return maintenance;
+      }
+      ZimbraLog.mailbox.info("Putting mailbox %d under maintenance.", getId());
+
+      purgeListeners();
+      index.evict();
+
+      maintenance = new MailboxMaintenance(mData.accountId, mId, this);
+      return maintenance;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * End maintenance mode
+   *
+   * @param success - whether to mark operation as success or take mailbox out of commision due to
+   *     failure
+   * @return true if maintenance is actually ended; false if maintenance is still wrapped by outer
+   *     lockout
+   * @throws ServiceException
+   */
+  synchronized boolean endMaintenance(boolean success) throws ServiceException {
+    if (maintenance == null) {
+      throw ServiceException.FAILURE("mainbox not in maintenance mode", null);
+    }
+
+    if (success) {
+      ZimbraLog.mailbox.info("Ending maintenance on mailbox %d.", getId());
+      if (maintenance.endInnerMaintenance()) {
+        ZimbraLog.mailbox.info("decreasing depth for mailboxId %d", getId());
+        return false;
+      } else {
+        maintenance = null;
+        return true;
+      }
+    } else {
+      ZimbraLog.mailbox.info("Ending maintenance and marking mailbox %d as unavailable.", getId());
+      maintenance.markUnavailable();
+      return true;
+    }
+  }
+
+  boolean isTransactionActive() {
+    return currentChange().depth > 0;
+  }
+
+  public void beginTransaction(String caller, OperationContext octxt) throws ServiceException {
+    beginTransaction(caller, System.currentTimeMillis(), octxt, null, null, true);
+  }
+
+  protected void beginReadTransaction(String caller, OperationContext octxt)
+      throws ServiceException {
+    beginTransaction(caller, System.currentTimeMillis(), octxt, null, null, false);
+  }
+
+  protected void beginTransaction(String caller, OperationContext octxt, RedoableOp recorder)
+      throws ServiceException {
+    long timestamp = octxt == null ? System.currentTimeMillis() : octxt.getTimestamp();
+    beginTransaction(caller, timestamp, octxt, recorder, null, true);
+  }
+
+  void beginTransaction(
+      String caller, OperationContext octxt, RedoableOp recorder, DbConnection conn)
+      throws ServiceException {
+    beginTransaction(caller, octxt, recorder, conn, true);
+  }
+
+  void beginTransaction(
+      String caller, OperationContext octxt, RedoableOp recorder, DbConnection conn, boolean write)
+      throws ServiceException {
+    long timestamp = octxt == null ? System.currentTimeMillis() : octxt.getTimestamp();
+    beginTransaction(caller, timestamp, octxt, recorder, conn, write);
+  }
+
+  private void beginTransaction(
+      String caller,
+      long time,
+      OperationContext octxt,
+      RedoableOp recorder,
+      DbConnection conn,
+      boolean write)
+      throws ServiceException {
+    write = write || requiresWriteLock();
+    assert recorder == null || write;
+    assert !Thread.holdsLock(this) : "use MailboxLock";
+    lock.lock(write);
+    if (!write && requiresWriteLock()) {
+      // another call must have purged the cache.
+      // the lock.lock() call should have resulted in write lock already
+      assert (lock.isWriteLockedByCurrentThread());
+      write = true;
+    }
+    currentChange().startChange(caller, octxt, recorder, write);
+
+    // if a Connection object was provided, use it
+    if (conn != null) {
+      setOperationConnection(conn);
+    }
+    boolean needRedo = needRedo(octxt, recorder);
+    // have a single, consistent timestamp for anything affected by this
+    // operation
+    currentChange().setTimestamp(time);
+    if (recorder != null && needRedo) {
+      recorder.start(time);
+    }
+
+    // if the caller has specified a constraint on the range of affected items, store it
+    if (recorder != null && needRedo && octxt != null && octxt.change > 0) {
+      recorder.setChangeConstraint(octxt.changetype, octxt.change);
+    }
+
+    // if we're redoing an op, preserve the old change ID
+    if (octxt != null && octxt.getChangeId() > 0) {
+      setOperationChangeID(octxt.getChangeId());
+    }
+    if (recorder != null && needRedo) {
+      recorder.setChangeId(getOperationChangeID());
+    }
+
+    // keep a hard reference to the item cache to avoid having it GCed during the op
+    ItemCache cache = mItemCache.get();
+    if (cache == null) {
+      cache = new ItemCache(this);
+      mItemCache = new SoftReference<>(cache);
+      ZimbraLog.cache.debug("created a new MailItem cache for mailbox " + getId());
+    }
+    currentChange().itemCache = cache;
+
+    // don't permit mailbox access during maintenance
+    if (maintenance != null && !maintenance.canAccess()) {
+      throw MailServiceException.MAINTENANCE(mId);
+    }
+    // we can only start a redoable operation as the transaction's base change
+    if (recorder != null && needRedo && currentChange().depth > 1) {
+      throw ServiceException.FAILURE(
+          "cannot start a logged transaction from within another transaction "
+              + "(current recorder="
+              + currentChange().recorder
+              + ")",
+          null);
+    }
+    // we'll need folders and tags loaded in order to handle ACLs
+    loadFoldersAndTags();
+  }
+
+  /**
+   * Returns the set of configuration info for the given section. We segment the mailbox-level
+   * configuration data into "sections" to allow server applications to store their config separate
+   * from all other apps. (So the IMAP server could store and retrieve the <tt>"imap"</tt> config
+   * section, etc.)
+   *
+   * @param octxt The context for this request (e.g. auth user id).
+   * @param section The config section to fetch.
+   * @perms full access to the mailbox (see {@link #hasFullAccess()})
+   * @return The {@link Metadata} representing the appropriate section's configuration information,
+   *     or <tt>null</tt> if none is found or if the caller does not have sufficient privileges to
+   *     read the mailbox's config.
+   */
+  public Metadata getConfig(OperationContext octxt, String section) throws ServiceException {
+    if (Strings.isNullOrEmpty(section)) {
+      return null;
+    }
+
+    // note: defaulting to true, not false...
+    boolean success = true;
+    try {
+      beginTransaction("getConfig", octxt, null);
+      // make sure they have sufficient rights to view the config
+      if (!hasFullAccess()) {
+        return null;
+      }
+      if (mData.configKeys == null || !mData.configKeys.contains(section)) {
+        return null;
+      }
+      String config = DbMailbox.getConfig(this, section);
+      if (config == null) {
+        return null;
+      }
+      try {
+        return new Metadata(config);
+      } catch (ServiceException e) {
+        success = false;
+        ZimbraLog.mailbox.warn("could not decode config metadata for section:" + section);
+        return null;
+      }
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public String getConfig(Pattern pattern) throws ServiceException {
+
+    String previousDeviceId = null;
+    if (!hasFullAccess()) {
+      return null;
+    }
+    if (mData.configKeys == null) /* || !mData.configKeys.contains(section)) */ {
+      return null;
+    } else {
+
+      SortedSet<String> clientIds = new TreeSet<>(mData.configKeys);
+      for (String key : clientIds) {
+        if (pattern.matcher(key).matches()) {
+
+          previousDeviceId = key;
+          if (previousDeviceId.contains(":")) {
+            int index = previousDeviceId.indexOf(":");
+            previousDeviceId = previousDeviceId.substring(0, index);
+          }
+          String tmp = previousDeviceId.toLowerCase();
+          if (!tmp.contains("build")) {
+            break;
+          }
+        }
+      }
+    }
+    return previousDeviceId;
+  }
+
+  /**
+   * Sets the configuration info for the given section. We segment the mailbox-level configuration
+   * data into "sections" to allow server applications to store their config separate from all other
+   * apps.
+   *
+   * @param octxt The context for this request (e.g. auth user id).
+   * @param section The config section to store.
+   * @param config The new config data for the section.
+   * @perms full access to the mailbox (see {@link #hasFullAccess()})
+   * @throws ServiceException The following error codes are possible:
+   *     <ul>
+   *       <li><tt>service.FAILURE</tt> - if there's a database failure
+   *       <li><tt>service.PERM_DENIED</tt> - if you don't have sufficient permissions
+   *     </ul>
+   *
+   * @see #getConfig(OperationContext, String)
+   */
+  public void setConfig(OperationContext octxt, String section, Metadata config)
+      throws ServiceException {
+    Preconditions.checkNotNull(section);
+
+    SetConfig redoPlayer = new SetConfig(mId, section, config);
+    boolean success = false;
+    try {
+      beginTransaction("setConfig", octxt, redoPlayer);
+
+      // make sure they have sufficient rights to view the config
+      if (!hasFullAccess()) {
+        throw ServiceException.PERM_DENIED("you do not have sufficient permissions");
+      }
+      currentChange().dirty.recordModified(this, Change.CONFIG);
+      currentChange().config = new Pair<>(section, config);
+      DbMailbox.updateConfig(this, section, config);
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Delete all of the metadata of a device by given device id. In ActiveSync, section is composed
+   * of deviceId<:CollectionClass>
+   *
+   * @param octxt The context for this request
+   * @param sectionPart The config section part
+   * @throws ServiceException
+   */
+  public void deleteConfig(OperationContext octxt, String sectionPart) throws ServiceException {
+    Preconditions.checkNotNull(sectionPart);
+
+    DeleteConfig redoPlayer = new DeleteConfig(mId, sectionPart);
+    boolean success = false;
+    try {
+      beginTransaction("deleteConfig", octxt, redoPlayer);
+
+      // make sure they have sufficient rights to view the config
+      if (!hasFullAccess()) {
+        throw ServiceException.PERM_DENIED("you do not have sufficient permissions");
+      }
+      currentChange().dirty.recordModified(this, Change.CONFIG);
+      DbMailbox.deleteConfig(this, sectionPart);
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  private ItemCache getItemCache() throws ServiceException {
+    if (!currentChange().isActive()) {
+      throw ServiceException.FAILURE(
+          "cannot access item cache outside a transaction active="
+              + currentChange().active
+              + ",depth="
+              + currentChange().depth,
+          null);
+    }
+    return currentChange().itemCache;
+  }
+
+  private void clearItemCache() {
+    if (currentChange().isActive()) {
+      currentChange().itemCache.clear();
+    } else {
+      mItemCache.clear();
+    }
+  }
+
+  void cache(MailItem item) throws ServiceException {
+    if (item == null || item.isTagged(Flag.FlagInfo.UNCACHED)) {
+      return;
+    }
+
+    if (item instanceof Tag) {
+      if (mTagCache != null) {
+        mTagCache.put(item.getId(), (Tag) item);
+        mTagCache.put(item.getName().toLowerCase(), (Tag) item);
+      }
+    } else if (item instanceof Folder) {
+      if (mFolderCache != null) {
+        mFolderCache.put((Folder) item);
+      }
+    } else {
+      getItemCache().put(item);
+    }
+
+    ZimbraLog.cache.debug("cached %s %d in mailbox %d", item.getType(), item.getId(), getId());
+  }
+
+  protected void uncache(MailItem item) throws ServiceException {
+    if (item == null) {
+      return;
+    }
+
+    if (item instanceof Tag) {
+      if (mTagCache == null) {
+        return;
+      }
+      mTagCache.remove(item.getId());
+      mTagCache.remove(item.getName().toLowerCase());
+    } else if (item instanceof Folder) {
+      if (mFolderCache == null) {
+        return;
+      }
+      mFolderCache.remove((Folder) item);
+    } else {
+      getItemCache().remove(item);
+      MessageCache.purge(item);
+    }
+
+    ZimbraLog.cache.debug("uncached %s %d in mailbox %d", item.getType(), item.getId(), getId());
+
+    uncacheChildren(item);
+  }
+
+  /**
+   * Removes an item from the <code>Mailbox</code>'s item cache. <i>Note: This function cannot be
+   * used to uncache {@link Tag}s and {@link Folder}s. You must call {@link #uncache(MailItem)} to
+   * remove those items from their respective caches.</i>
+   *
+   * @param itemId The id of the item to uncache
+   */
+  void uncacheItem(Integer itemId) throws ServiceException {
+    MailItem item = getItemCache().remove(itemId);
+    if (ZimbraLog.cache.isDebugEnabled()) {
+      ZimbraLog.cache.debug("uncached item " + itemId + " in mailbox " + getId());
+    }
+    if (item != null) {
+      MessageCache.purge(item);
+    } else {
+      MessageCache.purge(this, itemId);
+    }
+  }
+
+  /**
+   * Removes all this item's children from the <code>Mailbox</code>'s cache. Does not uncache the
+   * item itself.
+   */
+  private void uncacheChildren(MailItem parent) throws ServiceException {
+    if (parent == null || !parent.canHaveChildren()) {
+      return;
+    }
+
+    Collection<? extends MailItem> cached;
+    if (!(parent instanceof Folder)) {
+      cached = getItemCache().values();
+    } else if (mFolderCache != null) {
+      cached = mFolderCache.values();
+    } else {
+      return;
+    }
+
+    int parentId = parent.getId();
+    List<MailItem> children = new ArrayList<>();
+    for (MailItem item : cached) {
+      if (item.getParentId() == parentId) {
+        children.add(item);
+      }
+    }
+
+    if (!children.isEmpty()) {
+      for (MailItem child : children) {
+        uncache(child);
+      }
+    }
+  }
+
+  private void clearFolderCache() {
+    mFolderCache = null;
+    requiresWriteLock = true;
+    // Remove from memcached cache
+    try {
+      FoldersTagsCache.getInstance().purgeMailbox(this);
+    } catch (ServiceException e) {
+      ZimbraLog.mailbox.warn("error deleting folders/tags cache from memcached.");
+    }
+  }
+
+  private void clearAppointmentCache() {
+    try {
+      CalendarCacheManager.getInstance().purgeMailbox(this);
+    } catch (ServiceException e) {
+      ZimbraLog.mailbox.warn("error deleting Appointment cache from Memcached.");
+    }
+  }
+
+  private void clearEffectiveACLCache() {
+    try {
+      EffectiveACLCache.getInstance().purgeMailbox(this);
+    } catch (ServiceException e) {
+      ZimbraLog.mailbox.warn("error deleting EffectiveACL cache from Memcached.");
+    }
+  }
+
+  private void clearTagCache() {
+    mTagCache = null;
+    requiresWriteLock = true;
+    // Remove from memcached cache
+    try {
+      FoldersTagsCache.getInstance().purgeMailbox(this);
+    } catch (ServiceException e) {
+      ZimbraLog.mailbox.warn("error deleting folders/tags cache from memcached.");
+    }
+  }
+
+  public void purgeCache() {
+    lock.lock();
+    try {
+      clearFolderCache();
+      clearTagCache();
+      clearItemCache();
+      clearAppointmentCache();
+      clearEffectiveACLCache();
+    } finally {
+      lock.release();
+    }
+  }
+  /**
+   * Removes all items of a specified type from the <tt>Mailbox</tt>'s caches. There may be some
+   * collateral damage: purging non-tag, non-folder types will drop the entire item cache.
+   *
+   * @param type The type of item to completely uncache. {@link MailItem#TYPE_UNKNOWN} uncaches all
+   *     items.
+   */
+  public void purge(MailItem.Type type) {
+    lock.lock();
+    try {
+      switch (type) {
+        case FOLDER:
+        case MOUNTPOINT:
+        case SEARCHFOLDER:
+          clearFolderCache();
+          break;
+        case FLAG:
+        case TAG:
+          clearTagCache();
+          break;
+        case UNKNOWN:
+          clearFolderCache();
+          clearTagCache();
+          clearItemCache();
+          break;
+        default:
+          clearItemCache();
+          break;
+      }
+    } finally {
+      lock.release();
+    }
+
+    ZimbraLog.cache.debug("purged type=%s", type);
+  }
+
+  public static final Set<Integer> REIFIED_FLAGS =
+      ImmutableSet.of(
+          Flag.ID_FROM_ME,
+          Flag.ID_ATTACHED,
+          Flag.ID_REPLIED,
+          Flag.ID_FORWARDED,
+          Flag.ID_COPIED,
+          Flag.ID_FLAGGED,
+          Flag.ID_DRAFT,
+          Flag.ID_DELETED,
+          Flag.ID_NOTIFIED,
+          Flag.ID_UNREAD,
+          Flag.ID_HIGH_PRIORITY,
+          Flag.ID_LOW_PRIORITY,
+          Flag.ID_VERSIONED,
+          Flag.ID_POPPED,
+          Flag.ID_NOTE,
+          Flag.ID_PRIORITY,
+          Flag.ID_INVITE,
+          Flag.ID_POST,
+          Flag.ID_MUTED);
+
+  /**
+   * Creates the default set of immutable system folders in a new mailbox. These system folders have
+   * fixed ids (e.g. {@link #ID_FOLDER_INBOX}) and are hardcoded in the server:
+   *
+   * <pre>
+   *     MAILBOX_ROOT
+   *       +--Tags
+   *       +--Conversations
+   *       +--Comments
+   *       +--&lt;other hidden system folders>
+   *       +--USER_ROOT
+   *            +--INBOX
+   *            +--Trash
+   *            +--Sent
+   *            +--&lt;other immutable folders>
+   *            +--&lt;user-created folders></pre>
+   *
+   * This method does <u>not</u> have hooks for inserting arbitrary folders, tags, or messages into
+   * a new mailbox.
+   *
+   * @see Folder#create(int, Mailbox, Folder, String, byte, byte, int, byte, String)
+   */
+  protected void initialize() throws ServiceException {
+    // the new mailbox's caches are created and the default set of flags are
+    // loaded by the earlier call to loadFoldersAndTags in beginTransaction
+    lock.lock();
+    try {
+      createDefaultFolders();
+      createDefaultFlags();
+
+      currentChange().itemId = getInitialItemId();
+      DbMailbox.updateMailboxStats(this);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * @see #initialize()
+   */
+  private void createDefaultFolders() throws ServiceException {
+    lock.lock();
+    try {
+      byte hidden = Folder.FOLDER_IS_IMMUTABLE | Folder.FOLDER_DONT_TRACK_COUNTS;
+      Folder root =
+          Folder.create(
+              ID_FOLDER_ROOT,
+              UUIDUtil.generateUUID(),
+              this,
+              null,
+              "ROOT",
+              hidden,
+              MailItem.Type.UNKNOWN,
+              0,
+              MailItem.DEFAULT_COLOR_RGB,
+              null,
+              null,
+              null);
+      Folder.create(
+          ID_FOLDER_TAGS,
+          UUIDUtil.generateUUID(),
+          this,
+          root,
+          "Tags",
+          hidden,
+          MailItem.Type.TAG,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_CONVERSATIONS,
+          UUIDUtil.generateUUID(),
+          this,
+          root,
+          "Conversations",
+          hidden,
+          MailItem.Type.CONVERSATION,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+
+      byte system = Folder.FOLDER_IS_IMMUTABLE;
+      Folder userRoot =
+          Folder.create(
+              ID_FOLDER_USER_ROOT,
+              UUIDUtil.generateUUID(),
+              this,
+              root,
+              "USER_ROOT",
+              system,
+              MailItem.Type.UNKNOWN,
+              0,
+              MailItem.DEFAULT_COLOR_RGB,
+              null,
+              null,
+              null);
+      Folder.create(
+          ID_FOLDER_INBOX,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Inbox",
+          system,
+          MailItem.Type.MESSAGE,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_TRASH,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Trash",
+          system,
+          MailItem.Type.UNKNOWN,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      new AddArchiveFolderUtil().createArchiveFolder(this, userRoot, system);
+      Folder.create(
+          ID_FOLDER_SPAM,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Junk",
+          system,
+          MailItem.Type.MESSAGE,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_SENT,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Sent",
+          system,
+          MailItem.Type.MESSAGE,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_DRAFTS,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Drafts",
+          system,
+          MailItem.Type.MESSAGE,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_CONTACTS,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Contacts",
+          system,
+          MailItem.Type.CONTACT,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_CALENDAR,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Calendar",
+          system,
+          MailItem.Type.APPOINTMENT,
+          Flag.BITMASK_CHECKED,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+      Folder.create(
+          ID_FOLDER_AUTO_CONTACTS,
+          UUIDUtil.generateUUID(),
+          this,
+          userRoot,
+          "Emailed Contacts",
+          system,
+          MailItem.Type.CONTACT,
+          0,
+          MailItem.DEFAULT_COLOR_RGB,
+          null,
+          null,
+          null);
+
+      if (LC.zimbra_feature_safe_unsubscribe_folder_enabled.booleanValue()) {
+        Folder.create(
+            ID_FOLDER_UNSUBSCRIBE,
+            UUIDUtil.generateUUID(),
+            this,
+            userRoot,
+            "Unsubscribe",
+            system,
+            MailItem.Type.MESSAGE,
+            0,
+            MailItem.DEFAULT_COLOR_RGB,
+            null,
+            null,
+            null);
+      }
+    } finally {
+      lock.release();
+    }
+  }
+
+  private void createDefaultFlags() throws ServiceException {
+    lock.lock();
+    try {
+      // for flags that we want to be searchable, put an entry in the TAG table
+      for (int tagId : REIFIED_FLAGS) {
+        DbTag.createTag(this, Flag.of(this, tagId).mData, null, false);
+      }
+    } finally {
+      lock.release();
+    }
+  }
+
+  private int getInitialItemId() {
+    return FIRST_USER_ID;
+  }
+
+  private void loadFoldersAndTags() throws ServiceException {
+    // if the persisted mailbox sizes aren't available, we *must* recalculate
+    boolean initial = mData.contacts < 0 || mData.size < 0;
+    if (mFolderCache != null && mTagCache != null && !initial) {
+      return;
+    }
+    if (ZimbraLog.cache.isDebugEnabled()) {
+      ZimbraLog.cache.debug(
+          "loading due to initial? %s folders? %s tags? %s writeChange? %s",
+          initial, mFolderCache == null, mTagCache == null, currentChange().writeChange);
+    }
+    assert (currentChange().writeChange);
+    assert (lock.isWriteLockedByCurrentThread());
+
+    ZimbraLog.cache.info("initializing folder and tag caches for mailbox %d", getId());
+    try {
+      DbMailItem.FolderTagMap folderData = new DbMailItem.FolderTagMap();
+      DbMailItem.FolderTagMap tagData = new DbMailItem.FolderTagMap();
+      MailboxData stats = null;
+
+      // Load folders and tags from memcached if we can.
+      boolean loadedFromMemcached = false;
+      if (!initial && !DebugConfig.disableFoldersTagsCache) {
+        FoldersTagsCache ftCache = FoldersTagsCache.getInstance();
+        FoldersTags ftData = ftCache.get(this);
+        if (ftData != null) {
+          List<Metadata> foldersMeta = ftData.getFolders();
+          for (Metadata meta : foldersMeta) {
+            MailItem.UnderlyingData ud = new MailItem.UnderlyingData();
+            ud.deserialize(meta);
+            folderData.put(ud, null);
+          }
+          List<Metadata> tagsMeta = ftData.getTags();
+          for (Metadata meta : tagsMeta) {
+            MailItem.UnderlyingData ud = new MailItem.UnderlyingData();
+            ud.deserialize(meta);
+            tagData.put(ud, null);
+          }
+          loadedFromMemcached = true;
+        }
+      }
+
+      if (!loadedFromMemcached) {
+        stats = DbMailItem.getFoldersAndTags(this, folderData, tagData, initial);
+      }
+
+      boolean persist = stats != null;
+      if (stats != null) {
+        if (mData.size != stats.size) {
+          currentChange().dirty.recordModified(this, Change.SIZE);
+          ZimbraLog.mailbox.debug(
+              "setting mailbox size to %d (was %d) for mailbox %d", stats.size, mData.size, mId);
+          mData.size = stats.size;
+        }
+        if (mData.contacts != stats.contacts) {
+          ZimbraLog.mailbox.debug(
+              "setting contact count to %d (was %d) for mailbox %d",
+              stats.contacts, mData.contacts, mId);
+          mData.contacts = stats.contacts;
+        }
+        DbMailbox.updateMailboxStats(this);
+      }
+
+      mFolderCache = new FolderCache();
+      // create the folder objects and, as a side-effect, populate the new cache
+      for (Map.Entry<MailItem.UnderlyingData, DbMailItem.FolderTagCounts> entry :
+          folderData.entrySet()) {
+        Folder folder = (Folder) MailItem.constructItem(this, entry.getKey());
+        DbMailItem.FolderTagCounts fcounts = entry.getValue();
+        if (fcounts != null) {
+          folder.setSize(
+              folder.getItemCount(),
+              fcounts.deletedCount,
+              fcounts.totalSize,
+              fcounts.deletedUnreadCount);
+        }
+      }
+      // establish the folder hierarchy
+      for (Folder folder : mFolderCache.values()) {
+        Folder parent = mFolderCache.get(folder.getFolderId());
+        // FIXME: side effect of this is that parent is marked as dirty...
+        if (parent != null) {
+          parent.addChild(folder, false);
+        }
+        // some broken upgrades ended up with CHANGE_DATE = NULL; patch it here
+        boolean badChangeDate = folder.getChangeDate() <= 0;
+        if (badChangeDate) {
+          markItemModified(folder, Change.INTERNAL_ONLY);
+          folder.metadataChanged();
+        }
+        // if we recalculated folder counts or had to fix CHANGE_DATE, persist those values now
+        if (persist || badChangeDate) {
+          folder.saveFolderCounts(initial);
+        }
+      }
+
+      mTagCache = new ConcurrentHashMap<>(tagData.size() * 3);
+      // create the tag objects and, as a side-effect, populate the new
+      // cache
+      for (Map.Entry<MailItem.UnderlyingData, DbMailItem.FolderTagCounts> entry :
+          tagData.entrySet()) {
+        Tag tag = new Tag(this, entry.getKey());
+        if (persist) {
+          tag.saveTagCounts();
+        }
+      }
+
+      if (!loadedFromMemcached && !DebugConfig.disableFoldersTagsCache) {
+        cacheFoldersTagsToMemcached();
+      }
+      if (requiresWriteLock) {
+        requiresWriteLock = false;
+        ZimbraLog.mailbox.debug("consuming forceWriteMode");
+        // we've reloaded folder/tags so new callers can go back to using read
+      }
+    } catch (ServiceException e) {
+      mTagCache = null;
+      mFolderCache = null;
+      throw e;
+    }
+  }
+
+  private void cacheFoldersTagsToMemcached() throws ServiceException {
+    lock.lock();
+    try {
+      List<Folder> folderList = new ArrayList<>(mFolderCache.values());
+      List<Tag> tagList = new ArrayList<>();
+      for (Map.Entry<Object, Tag> entry : mTagCache.entrySet()) {
+        // A tag is cached twice, once by its id and once by name.  Dedupe.
+        if (entry.getKey() instanceof String) {
+          tagList.add(entry.getValue());
+        }
+      }
+      FoldersTags ftData = new FoldersTags(folderList, tagList);
+      FoldersTagsCache ftCache = FoldersTagsCache.getInstance();
+      ftCache.put(this, ftData);
+    } finally {
+      lock.release();
+    }
+  }
+
+  public void recalculateFolderAndTagCounts() throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("recalculateFolderAndTagCounts", null);
+
+      // force the recalculation of all folder/tag/mailbox counts and sizes
+      clearFolderCache();
+      clearTagCache();
+      mData.contacts = -1;
+      loadFoldersAndTags();
+
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public void deleteMailbox() throws ServiceException {
+    deleteMailbox(DeleteBlobs.ALWAYS);
+  }
+
+  public enum DeleteBlobs {
+    ALWAYS,
+    NEVER,
+    UNLESS_CENTRALIZED
+  }
+
+  private static class MessageCachePurgeCallback implements DbMailItem.Callback<String> {
+    @Override
+    public void call(String value) {
+      MessageCache.purge(value);
+    }
+  }
+
+  public void deleteMailbox(DeleteBlobs deleteBlobs) throws ServiceException {
+    StoreManager sm = StoreManager.getInstance();
+    boolean deleteStore =
+        deleteBlobs == DeleteBlobs.ALWAYS
+            || (deleteBlobs == DeleteBlobs.UNLESS_CENTRALIZED
+                && !sm.supports(StoreFeature.CENTRALIZED));
+    SpoolingCache<MailboxBlob.MailboxBlobInfo> blobs = null;
+
+    lock.lock();
+    try {
+      // first, throw the mailbox into maintenance mode
+      //   (so anyone else with a cached reference to the Mailbox can't use it)
+      MailboxMaintenance maint = null;
+      try {
+        maint = MailboxManager.getInstance().beginMaintenance(mData.accountId, mId);
+      } catch (MailServiceException e) {
+        // Ignore wrong mailbox exception.  It may be thrown if we're redoing a DeleteMailbox that
+        // was interrupted
+        // when server crashed in the middle of the operation.  Database says the mailbox has been
+        // deleted, but
+        // there may be other files that still need to be cleaned up.
+        if (!MailServiceException.WRONG_MAILBOX.equals(e.getCode())) {
+          throw e;
+        }
+      }
+
+      DeleteMailbox redoRecorder = new DeleteMailbox(mId);
+      boolean needRedo = needRedo(null, redoRecorder);
+      boolean success = false;
+      try {
+        beginTransaction("deleteMailbox", null, redoRecorder);
+        if (needRedo) {
+          redoRecorder.log();
+        }
+
+        if (deleteStore && !sm.supports(StoreManager.StoreFeature.BULK_DELETE)) {
+          blobs = DbMailItem.getAllBlobs(this);
+        }
+
+        try {
+          // Remove the mime messages from MessageCache
+          if (deleteStore) {
+            DbMailItem.visitAllBlobDigests(this, new MessageCachePurgeCallback());
+          }
+          // remove all the relevant entries from the database
+          DbConnection conn = getOperationConnection();
+          DbMailbox.clearMailboxContent(this);
+          DbMailbox.deleteMailbox(conn, this);
+          DbVolumeBlobs.deleteBlobRef(conn, this);
+          // Remove all data related to this mailbox from memcached, so the data doesn't
+          // get used by another user later by mistake if/when mailbox id gets reused.
+          MemcachedCacheManager.purgeMailbox(this);
+
+          success = true;
+        } finally {
+          // commit the DB transaction before touching the store!  (also ends the operation)
+          endTransaction(success);
+        }
+
+        // remove all traces of the mailbox from the Mailbox cache
+        //   (so anyone asking for the Mailbox gets NO_SUCH_MBOX or creates a fresh new empty one
+        // with a different id)
+        MailboxManager.getInstance().markMailboxDeleted(this);
+
+        // attempt to nuke the store and index
+        try {
+          index.deleteIndex();
+        } catch (IOException iox) {
+          ZimbraLog.store.warn("Unable to delete index data", iox);
+        }
+
+        if (deleteStore) {
+          try {
+            sm.deleteStore(this, blobs);
+          } catch (IOException iox) {
+            ZimbraLog.store.warn("Unable to delete message data", iox);
+          }
+        }
+      } finally {
+        if (needRedo) {
+          if (success) {
+            redoRecorder.commit();
+          } else {
+            redoRecorder.abort();
+          }
+        }
+
+        if (maint != null) {
+          if (success) {
+            // twiddle the mailbox lock [must be the last command of this function!]
+            //   (so even *we* can't access this Mailbox going forward)
+            maint.markUnavailable();
+          } else {
+            // end the maintenance if the delete is not successful.
+            MailboxManager.getInstance().endMaintenance(maint, success, true);
+          }
+        }
+
+        if (blobs != null) {
+          blobs.cleanup();
+        }
+      }
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * mark mailbox deleted
+   *
+   * @throws ServiceException
+   */
+  public void markMailboxDeleted() throws ServiceException {
+    MailboxManager.getInstance().markMailboxDeleted(this);
+    Provisioning provisioning = Provisioning.getInstance();
+    if (provisioning instanceof ProvisioningCache) {
+      String accountId = getAccountId();
+      Account acct = Provisioning.getInstance().get(AccountBy.id, accountId);
+      if (acct != null) {
+        ((ProvisioningCache) provisioning).removeFromCache(acct);
+      }
+    }
+  }
+
+  public void renameMailbox(String oldName, String newName) throws ServiceException {
+    renameMailbox(null, oldName, newName);
+  }
+
+  public void renameMailbox(OperationContext octxt, String oldName, String newName)
+      throws ServiceException {
+    if (Strings.isNullOrEmpty(newName)) {
+      throw ServiceException.INVALID_REQUEST("Cannot rename mailbox to empty name", null);
+    }
+    RenameMailbox redoRecorder = new RenameMailbox(mId, oldName, newName);
+    boolean success = false;
+    try {
+      beginTransaction("renameMailbox", octxt, redoRecorder);
+
+      DbMailbox.renameMailbox(this, newName);
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public MailboxVersion getVersion() {
+    lock.lock(); // for memory visibility
+    try {
+      return mData.version;
+    } finally {
+      lock.release();
+    }
+  }
+
+  void updateVersion(MailboxVersion vers) throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("updateVersion", null);
+
+      // remove the deprecated ZIMBRA.MAILBOX_METADATA version value, if present
+      if (mData.configKeys != null && mData.configKeys.contains(MailboxVersion.MD_CONFIG_VERSION)) {
+        currentChange().dirty.recordModified(this, Change.CONFIG);
+        currentChange().config = new Pair<>(MailboxVersion.MD_CONFIG_VERSION, null);
+        DbMailbox.updateConfig(this, MailboxVersion.MD_CONFIG_VERSION, null);
+      }
+
+      // write the new version to ZIMBRA.MAILBOX
+      MailboxVersion version = new MailboxVersion(vers);
+      DbMailbox.updateVersion(this, version);
+      mData.version = version;
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Recalculates the size, metadata, etc. for an existing MailItem and persists that information to
+   * the database. Maintains any existing mutable metadata. Updates mailbox and folder sizes
+   * appropriately.
+   *
+   * @param id The item ID of the MailItem to reanalyze.
+   * @param type The item's type (e.g. {@link MailItem#TYPE_MESSAGE}).
+   * @param data The (optional) extra item data for indexing (e.g. a Message's {@link
+   *     ParsedMessage}.
+   */
+  void reanalyze(int id, MailItem.Type type, Object data, long size) throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("reanalyze", null);
+      MailItem item;
+      try {
+        item = getItemById(id, type);
+      } catch (NoSuchItemException e) { // fallback to dumpster
+        item = getDumpsterItemById(id, type);
+      }
+      item.reanalyze(data, size);
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Returns the access rights that the user has been granted on this item. The owner of the {@link
+   * Mailbox} has all rights on all items in the Mailbox, as do all admin accounts. All other users
+   * must be explicitly granted access. <i>(Tag sharing and negative rights not yet
+   * implemented.)</i> This operation will succeed even if the authenticated user from the {@link
+   * OperationContext} does not have {@link ACL#RIGHT_READ} on the requested item.
+   *
+   * <p>If you want to know if an account has {@link ACL#RIGHT_WRITE} on an item, call
+   *
+   * <pre>
+   *    (mbox.getEffectivePermissions(new OperationContext(acct), itemId) &
+   *         ACL.RIGHT_WRITE) != 0</pre>
+   *
+   * @param octxt The context (authenticated user, redo player, other constraints) under which this
+   *     operation is executed. Note, if the callstack is currently in a transaction, this octxt
+   *     will be ignored for right checking purpose; the OperationContext object associated with the
+   *     top-most transaction will be used for right checking purpose instead.
+   * @param itemId The item whose permissions we need to query.
+   * @param type The item's type, or {@link MailItem#TYPE_UNKNOWN}.
+   * @return An OR'ed-together set of rights, e.g. {@link ACL#RIGHT_READ} and {@link
+   *     ACL#RIGHT_INSERT}.
+   * @throws ServiceException The following error codes are possible:
+   *     <ul>
+   *       <li><tt>mail.NO_SUCH_ITEM</tt> - the specified item does not exist
+   *       <li><tt>service.FAILURE</tt> - if there's a database failure, LDAP error, or other
+   *           internal error
+   *     </ul>
+   *
+   * @see ACL
+   * @see MailItem#checkRights(short, Account, boolean)
+   */
+  public short getEffectivePermissions(OperationContext octxt, int itemId, MailItem.Type type)
+      throws ServiceException {
+    boolean success = false;
+    try {
+      beginReadTransaction("getEffectivePermissions", octxt);
+
+      // fetch the item without perm check so we get it even if the
+      // authenticated user doesn't have read permissions on it
+      MailItem item = getItemById(itemId, type);
+
+      // use ~0 to query *all* rights; may need to change this when we do negative rights
+      short rights =
+          item.checkRights((short) ~0, getAuthenticatedAccount(), isUsingAdminPrivileges());
+      success = true;
+      return rights;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * This API uses the credentials in authedAcct/asAdmin parameters.
+   *
+   * @see #getEffectivePermissions(OperationContext, int, com.zimbra.cs.mailbox.MailItem.Type)
+   */
+  public short getEffectivePermissions(
+      Account authedAcct, boolean asAdmin, int itemId, MailItem.Type type) throws ServiceException {
+
+    boolean success = false;
+    try {
+      beginReadTransaction("getEffectivePermissions", new OperationContext(authedAcct, asAdmin));
+
+      // fetch the item without perm check so we get it even if the
+      // authenticated user doesn't have read permissions on it
+      MailItem item = getItemById(itemId, type);
+
+      // use ~0 to query *all* rights; may need to change this when we do negative rights
+      short rights = item.checkRights((short) ~0, authedAcct, asAdmin);
+      success = true;
+      return rights;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  /**
+   * Returns whether this type of {@link MailItem} is definitely preloaded in one of the {@link
+   * Mailbox}'s caches.
+   *
+   * @param type The type of <tt>MailItem</tt>.
+   * @return <tt>true</tt> if the item is a {@link Folder} or {@link Tag} or one of their
+   *     subclasses.
+   * @see #mTagCache
+   * @see #mFolderCache
+   */
+  public static boolean isCachedType(MailItem.Type type) {
+    switch (type) {
+      case FOLDER:
+      case SEARCHFOLDER:
+      case TAG:
+      case FLAG:
+      case MOUNTPOINT:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  protected <T extends MailItem> T checkAccess(T item) throws ServiceException {
+    if (item == null || item.canAccess(ACL.RIGHT_READ)) {
+      return item;
+    } else {
+      throw ServiceException.PERM_DENIED("you do not have sufficient permissions");
+    }
+  }
+
+  /**
+   * Makes a copy of the given item with {@link Flag#BITMASK_UNCACHED} set. This copy is not linked
+   * to its {@code Mailbox} and thus will not change when modifications are subsequently made to the
+   * original item. The original item is unchanged.
+   *
+   * <p>This method should only be called <i>immediately</i> before returning an item from a public
+   * {@code Mailbox} method. In order to handle recursive calls, item duplication occurs only when
+   * we're in a top-level transaction; otherwise, the original item is returned.
+   *
+   * @see #snapshotFolders()
+   */
+  @SuppressWarnings("unchecked")
+  private <T extends MailItem> T snapshotItem(T item) throws ServiceException {
+    if (item == null || item.isTagged(Flag.FlagInfo.UNCACHED) || currentChange().depth > 1) {
+      return item;
+    }
+    if (item instanceof Folder) {
+      return mFolderCache == null ? item : (T) snapshotFolders().get(item.getId());
+    }
+
+    MailItem.UnderlyingData data = item.getUnderlyingData().clone();
+    data.setFlag(Flag.FlagInfo.UNCACHED);
+    data.metadata = item.encodeMetadata().toString();
+    if (item instanceof VirtualConversation) {
+      // VirtualConversations need to be special-cased since MailItem.constructItem() returns null
+      // for them
+      return (T) new VirtualConversation(this, data);
+    } else {
+      return (T) MailItem.constructItem(this, data);
+    }
+  }
+
+  /**
+   * Makes a copy of the {@code Mailbox}'s entire {@code Folder} tree with {@link
+   * Flag#BITMASK_UNCACHED} set on each copied folder. This copy is not linked to its {@code
+   * Mailbox} and thus will not change when modifications are subsequently made to any of the
+   * folders. The original folders are unchanged.
+   *
+   * <p>This method should only be called <i>immediately</i> before returning the folder set from a
+   * public {@code Mailbox} method. In order to handle recursive calls, item duplication occurs only
+   * when we're in a top-level transaction; otherwise, the live folder cache is returned.
+   *
+   * <p>If the {@code Mailbox}'s folder cache is {@code null}, this method will also return {@code
+   * null}.
+   */
+  private FolderCache snapshotFolders() throws ServiceException {
+    if (currentChange().depth > 1 || mFolderCache == null) {
+      return mFolderCache;
+    } else {
+      return mFolderCache.makeCopy();
+    }
+  }
+
+  private static Set<MailItem.Type> FOLDER_TYPES =
+      EnumSet.of(MailItem.Type.FOLDER, MailItem.Type.SEARCHFOLDER, MailItem.Type.MOUNTPOINT);
+
+  /**
+   * Makes a deep copy of the {@code PendingLocalModifications} object with {@link
+   * Flag#BITMASK_UNCACHED} set on each {@code MailItem} present in the {@code created} and {@code
+   * modified} hashes. These copied {@code MailItem}s are not linked to their {@code Mailbox} and
+   * thus will not change when modifications are subsequently made to the contents of the {@code
+   * Mailbox}. The original {@code PendingLocalModifications} object and the {@code MailItem}s it
+   * references are unchanged.
+   *
+   * <p>This method should only be called <i>immediately</i> before notifying listeners of the
+   * changes from the currently-ending transaction.
+   */
+  private PendingLocalModifications snapshotModifications(PendingLocalModifications pms)
+      throws ServiceException {
+    if (pms == null) {
+      return null;
+    }
+    assert (currentChange().depth == 0);
+
+    ItemCache cache = mItemCache.get();
+    FolderCache folders =
+        mFolderCache == null || Collections.disjoint(pms.changedTypes, FOLDER_TYPES)
+            ? mFolderCache
+            : snapshotFolders();
+
+    PendingLocalModifications snapshot = new PendingLocalModifications();
+
+    if (pms.deleted != null && !pms.deleted.isEmpty()) {
+      snapshot.recordDeleted(pms.deleted);
+    }
+
+    if (pms.created != null && !pms.created.isEmpty()) {
+      for (BaseItemInfo item : pms.created.values()) {
+        if (item instanceof Folder && folders != null) {
+          Folder folder = (Folder) item;
+          Folder snapshotted = folders.get(folder.getId());
+          if (snapshotted == null) {
+            ZimbraLog.mailbox.warn(
+                "folder missing from snapshotted folder set: %d", folder.getId());
+            snapshotted = folder;
+          }
+          snapshot.recordCreated(snapshotted);
+        } else if (item instanceof Tag) {
+          Tag tag = (Tag) item;
+          if (tag.isListed() || tag.isImapVisible()) {
+            snapshot.recordCreated(snapshotItem(tag));
+          }
+        } else if (item instanceof MailItem) {
+          MailItem mi = (MailItem) item;
+          // NOTE: if the folder cache is null, folders fall down here and should always get copy ==
+          // false
+          if (cache != null && cache.contains(mi)) {
+            mi = snapshotItem(mi);
+          }
+          snapshot.recordCreated(mi);
+        }
+      }
+    }
+
+    if (pms.modified != null && !pms.modified.isEmpty()) {
+      for (Map.Entry<PendingModifications.ModificationKey, Change> entry :
+          pms.modified.entrySet()) {
+        Change chg = entry.getValue();
+        if (!(chg.what instanceof MailItem)) {
+          snapshot.recordModified(entry.getKey(), chg);
+          continue;
+        }
+
+        MailItem item = (MailItem) chg.what;
+        if (item instanceof Folder && folders != null) {
+          Folder folder = folders.get(item.getId());
+          if (folder == null) {
+            ZimbraLog.mailbox.warn("folder missing from snapshotted folder set: %d", item.getId());
+            folder = (Folder) item;
+          }
+          snapshot.recordModified(folder, chg.why, (MailItem) chg.preModifyObj);
+        } else if (item instanceof Tag) {
+          if (((Tag) item).isListed()) {
+            snapshot.recordModified(snapshotItem(item), chg.why, (MailItem) chg.preModifyObj);
+          }
+        } else {
+          // NOTE: if the folder cache is null, folders fall down here and should always get copy ==
+          // false
+          if (cache != null && cache.contains(item)) {
+            item = snapshotItem(item);
+          }
+          snapshot.recordModified(item, chg.why, (MailItem) chg.preModifyObj);
+        }
+      }
+    }
+
+    return snapshot;
+  }
+
+  /**
+   * Returns the <tt>MailItem</tt> with the specified id.
+   *
+   * @throws NoSuchItemException if the item does not exist
+   */
+  public MailItem getItemById(OperationContext octxt, int id, MailItem.Type type)
+      throws ServiceException {
+    boolean success = false;
+    try {
+      // tag/folder caches are populated in beginTransaction...
+      beginReadTransaction("getItemById", octxt);
+      MailItem item = checkAccess(getItemById(id, type));
+      success = true;
+      return item;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public MailItem getDumpsterItemById(OperationContext octxt, int id, MailItem.Type type)
+      throws ServiceException {
+    boolean success = false;
+    try {
+      beginReadTransaction("getItemById", octxt);
+      MailItem item = checkAccess(getDumpsterItemById(id, type));
+      success = true;
+      return item;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  // Returns true if the item in dumpster is visible to the user.
+  // Item is hidden from non-admin user if it is too old or is a spam.
+  private boolean isVisibleInDumpster(MailItem item) throws ServiceException {
+    OperationContext octxt = getOperationContext();
+    if (!hasFullAdminAccess(octxt)) {
+      long now = octxt != null ? octxt.getTimestamp() : System.currentTimeMillis();
+      long threshold = now - getAccount().getDumpsterUserVisibleAge();
+      if (item.getChangeDate() < threshold || item.inSpam()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  MailItem getDumpsterItemById(int id, MailItem.Type type) throws ServiceException {
+    MailItem item = null;
+    try {
+      item = MailItem.getById(this, id, type, true);
+      if (item != null && !isVisibleInDumpster(item)) {
+        item = null;
+      }
+    } catch (NoSuchItemException e) {
+    }
+    // Both truly non-existent case and age-filtered case throw
+    // noSuchItem exception here. This way the client
+    // can't distinguish the two cases from the stack trace in the soap
+    // fault.
+    if (item == null) {
+      throw MailItem.noSuchItem(id, type);
+    }
+    return item;
+  }
+
+  MailItem getItemById(int id, MailItem.Type type) throws ServiceException {
+    // try the cache first
+    MailItem item = getCachedItem(id, type);
+    if (item != null) {
+      return item;
+    }
+
+    // the tag and folder caches contain ALL tags and folders, so cache miss == doesn't exist
+    if (isCachedType(type)) {
+      throw MailItem.noSuchItem(id, type);
+    }
+    boolean virtualConv = false;
+    boolean cachedMsg = true;
+    boolean sameId = true;
+    if (id <= -FIRST_USER_ID) {
+      virtualConv = true;
+      ZimbraLog.mailbox.debug("getting virtual conversation");
+      // special-case virtual conversations
+      if (type != MailItem.Type.CONVERSATION && type != MailItem.Type.UNKNOWN) {
+        throw MailItem.noSuchItem(id, type);
+      }
+      Message msg = getCachedMessage(-id);
+      if (msg == null) {
+        ZimbraLog.mailbox.debug("message not cached");
+        cachedMsg = false;
+        msg = new MailboxMail(this).getMessageById(-id);
+      }
+      int convId = msg.getConversationId();
+      if (msg.getConversationId() != id) {
+        ZimbraLog.mailbox.debug(
+            "message(%d) conv id(%d) != id(%d), getting parent",
+            msg.getId(), msg.getConversationId(), id);
+        sameId = false;
+        item = msg.getParent();
+        if (item == null) {
+          ZimbraLog.mailbox.warn(
+              "got null parent for message id [%d] conv id [%d] (before condition [%d]) != id [%d]."
+                  + " equality? [%s:%s] in dumpster? [%s]",
+              msg.getId(),
+              msg.getConversationId(),
+              convId,
+              id,
+              convId == id,
+              msg.getConversationId() == id,
+              msg.inDumpster());
+        }
+      } else {
+        ZimbraLog.mailbox.debug("returning normal virtual conv");
+        item = new VirtualConversation(this, msg);
+      }
+    } else {
+      // cache miss, so fetch from the database
+      item = MailItem.getById(this, id, type);
+    }
+    if (item == null) {
+      ZimbraLog.mailbox.warn(
+          "item is null for id [%d] in mailbox [%d]. Virtual conv? [%s] cachedMsg? [%s] sameId?"
+              + " [%s]",
+          id, this.mId, virtualConv, cachedMsg, sameId);
+      throw MailItem.noSuchItem(id, type);
+    }
+    return item;
+  }
+
+  /**
+   * @return <tt>MailItem</tt>s with the specified ids.
+   * @throws NoSuchItemException if any item does not exist
+   */
+  public MailItem[] getItemById(OperationContext octxt, Collection<Integer> ids, MailItem.Type type)
+      throws ServiceException {
+      return getItemById(octxt, Ints.toArray(ids), type);
+  }
+
+  /**
+   * Returns <tt>MailItem</tt>s with the specified ids.
+   *
+   * @throws NoSuchItemException any item does not exist
+   */
+  public MailItem[] getItemById(OperationContext octxt, int[] ids, MailItem.Type type)
+      throws ServiceException {
+    boolean success = false;
+    try {
+      // tag/folder caches are populated in beginTransaction...
+      beginTransaction("getItemById[]", octxt);
+      MailItem[] items = getItemById(ids, type);
+      // make sure all those items are visible...
+      for (MailItem item : items) {
+        checkAccess(item);
+      }
+      success = true;
+      return items;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  public MailItem[] getDumpsterItemById(OperationContext octxt, int[] ids, MailItem.Type type)
+      throws ServiceException {
+    boolean success = false;
+    try {
+      beginTransaction("getItemById[]", octxt);
+      MailItem[] items = getDumpsterItemById(ids, type);
+      // make sure all those items are visible...
+      for (MailItem item : items) {
+        checkAccess(item);
+      }
+      success = true;
+      return items;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  MailItem[] getDumpsterItemById(int[] ids, MailItem.Type type) throws ServiceException {
+    if (!currentChange().active) {
+      throw ServiceException.FAILURE("must be in transaction", null);
+    }
+    if (ids == null) {
+      return null;
+    }
+    MailItem[] items = new MailItem[ids.length];
+    for (int i = 0; i < items.length; ++i) {
+      int id = ids[i];
+      if (id > 0) {
+        items[i] = getDumpsterItemById(id, type);
+      }
+    }
+    return items;
+  }
+
+  MailItem[] getItemById(int[] ids, MailItem.Type type) throws ServiceException {
+    if (!currentChange().active) {
+      throw ServiceException.FAILURE("must be in transaction", null);
+    }
+    if (ids == null) {
+      return null;
+    }
+    MailItem[] items = new MailItem[ids.length];
+
+    Set<Integer> uncached = new HashSet<>();
+
+    // try the cache first
+    Integer miss = null;
+    boolean relaxType = false;
+    for (int i = 0; i < ids.length; i++) {
+      // special-case -1 as a signal to return null...
+      if (ids[i] == ID_AUTO_INCREMENT) {
+        items[i] = null;
+      } else {
+        Integer key = ids[i];
+        MailItem item = getCachedItem(key, type);
+        // special-case virtual conversations
+        if (item == null && ids[i] <= -FIRST_USER_ID) {
+
+          if (!MailItem.isAcceptableType(type, MailItem.Type.CONVERSATION)) {
+            throw MailItem.noSuchItem(ids[i], type);
+          }
+          Message msg = getCachedMessage(-ids[i]);
+          if (msg != null) {
+            if (msg.getConversationId() == ids[i]) {
+              item = new VirtualConversation(this, msg);
+            } else {
+              item = getCachedConversation(key = msg.getConversationId());
+            }
+          } else {
+            // need to fetch the message in order to get its conv...
+            key = -ids[i];
+            relaxType = true;
+          }
+        }
+        items[i] = item;
+        if (item == null) {
+          uncached.add(miss = key);
+        }
+      }
+    }
+    if (uncached.isEmpty()) {
+      return items;
+    }
+
+    // the tag and folder caches contain ALL tags and folders, so cache miss == doesn't exist
+    if (isCachedType(type)) {
+      throw MailItem.noSuchItem(miss, type);
+    }
+
+    // cache miss, so fetch from the database
+    List<MailItem> itemsFromDb =
+        MailItem.getById(this, uncached, relaxType ? MailItem.Type.UNKNOWN : type);
+    HashMap<Integer, MailItem> tempCache = new HashMap<>();
+    for (MailItem item : itemsFromDb) {
+      tempCache.put(item.getId(), item);
+    }
+    uncached.clear();
+    Map<Integer, Integer> virtualConvsToRealConvs = new HashMap<>();
+    for (int i = 0; i < ids.length; i++) {
+      if (ids[i] != ID_AUTO_INCREMENT && items[i] == null) {
+        if (ids[i] <= -FIRST_USER_ID) {
+          // special-case virtual conversations
+          MailItem item = tempCache.get(-ids[i]);
+          if (!(item instanceof Message)) {
+            throw MailItem.noSuchItem(ids[i], type);
+          } else if (item.getParentId() == ids[i]) {
+            items[i] = new VirtualConversation(this, (Message) item);
+          } else {
+            items[i] = tempCache.get(item.getParentId());
+            if (items[i] == null) {
+              virtualConvsToRealConvs.put(ids[i], item.getParentId());
+            }
+          }
+        } else {
+          if ((items[i] = tempCache.get(ids[i])) == null) {
+            throw MailItem.noSuchItem(ids[i], type);
+          }
+        }
+      }
+    }
+
+    // special case asking for VirtualConversation but having it be a real Conversation
+    if (!virtualConvsToRealConvs.isEmpty()) {
+      itemsFromDb =
+          MailItem.getById(this, virtualConvsToRealConvs.values(), MailItem.Type.CONVERSATION);
+      for (MailItem item : itemsFromDb) {
+        tempCache.put(item.getId(), item);
+      }
+      for (int i = 0; i < ids.length; i++) {
+        if (ids[i] <= -FIRST_USER_ID && items[i] == null) {
+          items[i] = tempCache.get(virtualConvsToRealConvs.get(ids[i]));
+          if (items[i] == null) {
+            throw MailItem.noSuchItem(ids[i], type);
+          }
+        }
+      }
+    }
+
+    return items;
+  }
+
+  /** retrieve an item from the Mailbox's caches; return null if no item found */
+  MailItem getCachedItem(Integer key) throws ServiceException {
+    MailItem item = null;
+    if (key < 0) {
+      item = Flag.of(this, key);
+    }
+    if (item == null && mTagCache != null) {
+      item = mTagCache.get(key);
+    }
+    if (item == null && mFolderCache != null) {
+      item = mFolderCache.get(key);
+    }
+    if (item == null) {
+      item = getItemCache().get(key);
+    }
+    logCacheActivity(key, item == null ? MailItem.Type.UNKNOWN : item.getType(), item);
+    return item;
+  }
+
+  private Message getCachedMessage(Integer id) throws ServiceException {
+    return (Message) getCachedItem(id, MailItem.Type.MESSAGE);
+  }
+
+  Conversation getCachedConversation(Integer id) throws ServiceException {
+    return (Conversation) getCachedItem(id, MailItem.Type.CONVERSATION);
+  }
+
+  MailItem getCachedItem(Integer key, MailItem.Type type) throws ServiceException {
+    MailItem item = null;
+    switch (type) {
+      case UNKNOWN:
+        return getCachedItem(key);
+      case FLAG:
+      case TAG:
+        if (key < 0) {
+          item = Flag.of(this, key);
+        } else if (mTagCache != null) {
+          item = mTagCache.get(key);
+        }
+        break;
+      case MOUNTPOINT:
+      case SEARCHFOLDER:
+      case FOLDER:
+        if (mFolderCache != null) {
+          item = mFolderCache.get(key);
+        }
+        break;
+      default:
+        item = getItemCache().get(key);
+        break;
+    }
+
+    if (item != null && !MailItem.isAcceptableType(type, MailItem.Type.of(item.mData.type))) {
+      item = null;
+    }
+
+    logCacheActivity(key, type, item);
+    return item;
+  }
+
+  /** retrieve an item from the Mailbox's caches; return null if no item found */
+  private MailItem getCachedItemByUuid(String uuid) throws ServiceException {
+    MailItem item = null;
+    if (mFolderCache != null) {
+      item = mFolderCache.get(uuid);
+    }
+    if (item == null) {
+      item = getItemCache().get(uuid);
+    }
+    logCacheActivity(uuid, item == null ? MailItem.Type.UNKNOWN : item.getType(), item);
+    return item;
+  }
+
+  MailItem getCachedItemByUuid(String uuid, MailItem.Type type) throws ServiceException {
+    MailItem item = null;
+    switch (type) {
+      case UNKNOWN:
+        return getCachedItemByUuid(uuid);
+      case MOUNTPOINT:
+      case SEARCHFOLDER:
+      case FOLDER:
+        if (mFolderCache != null) {
+          item = mFolderCache.get(uuid);
+        }
+        break;
+      default:
+        item = getItemCache().get(uuid);
+        break;
+    }
+
+    if (item != null && !MailItem.isAcceptableType(type, MailItem.Type.of(item.mData.type))) {
+      item = null;
+    }
+
+    logCacheActivity(uuid, type, item);
+    return item;
+  }
+
+  /** translate from the DB representation of an item to its Mailbox abstraction */
+  public MailItem getItem(MailItem.UnderlyingData data) throws ServiceException {
+    if (data == null) {
+      return null;
+    }
+    MailItem item = getCachedItem(data.id, MailItem.Type.of(data.type));
+    // XXX: should we sanity-check the cached version to make sure all the data matches?
+    if (item != null) {
+      return item;
+    }
+    return MailItem.constructItem(this, data);
+  }
+
+  /**
+   * Returns a list of all {@link Folder}s that the authenticated user from the current transaction
+   * has a certain set of rights on. Returns {@code null} if the authenticated user has the required
+   * access on the entire Mailbox.
+   *
+   * @param rights bitmask representing the required permissions
+   */
+  Set<Folder> getAccessibleFolders(short rights) throws ServiceException {
+    if (!currentChange().isActive()) {
+      throw ServiceException.FAILURE("cannot get visible hierarchy outside transaction", null);
+    }
+    if (hasFullAccess()) {
+      return null;
+    }
+    boolean incomplete = false;
+    Set<Folder> visible = new HashSet<>();
+    for (Folder folder : mFolderCache.values()) {
+      if (folder.canAccess(rights)) {
+        visible.add(folder);
+      } else {
+        incomplete = true;
+      }
+    }
+    return incomplete ? visible : null;
+  }
+
+  List<Folder> listAllFolders() {
+    return new ArrayList<>(mFolderCache.values());
+  }
+
+  public static class FolderNode {
+    public int mId;
+    public String mName;
+    public Folder mFolder;
+    public List<FolderNode> mSubfolders = new ArrayList<>();
+
+    @Override
+    public String toString() {
+      return "" + mName + " [" + mId + "]" + (mFolder == null ? " (hidden)" : "");
+    }
+  }
+
+  public enum BrowseBy {
+    attachments,
+    domains,
+    objects
+  }
+
+  AuthToken getAuthToken(OperationContext octxt) throws ServiceException {
+    AuthToken authToken = octxt == null ? null : octxt.getAuthToken();
+
+    if (authToken == null) {
+      Account authuser = octxt == null ? getAccount() : octxt.getAuthenticatedUser();
+      boolean isAdminRequest = octxt == null ? false : octxt.isUsingAdminPrivileges();
+      authToken = AuthProvider.getAuthToken(authuser, isAdminRequest);
+    }
+    return authToken;
+  }
+
+  public static String getHash(String subject) {
+    return ByteUtil.getSHA1Digest(
+        Strings.nullToEmpty(subject).getBytes(StandardCharsets.UTF_8), true);
+  }
+
+  // please keep this package-visible but not public
+  // please keep this package-visible but not public
+  // please keep this package-visible but not public
+  /** Resets all INDEX_ID in MAIL_ITEM table. The caller must hold the mailbox lock. */
+  void resetIndex() throws ServiceException {
+    assert (lock.isWriteLockedByCurrentThread());
+
+    boolean success = false;
+    try {
+      beginTransaction("resetIndex", null);
+      DbMailItem.resetIndexId(getOperationConnection(), this);
+      success = true;
+    } finally {
+      endTransaction(success);
+    }
+  }
+
+  // common code for the two AlterTag variants (Flag.FlagInfo vs. by tag name)
+  TypedIdList collectPendingTombstones() {
+    if (!isTrackingSync() || currentChange().deletes == null) {
+      return null;
+    }
+    return new TypedIdList(currentChange().deletes.itemIds);
+  }
+
+  // Coordinate other conflicting operations (such as backup) and shared delivery, delivery of a
+  // message to
+  // multiple recipients.  Such operation on a mailbox and shared delivery
+  // are mutually exclusive.  More precisely, the op may not begin
+  // when there is a shared delivery in progress for the mailbox.
+  // Delivery of a shared message to the mailbox must be denied and
+  // deferred when the mailbox is being operated on or has a request
+  // for such op pending.
+  private static class SharedDeliveryCoordinator {
+    public int mNumDelivs;
+    public boolean mSharedDeliveryAllowed;
+
+    public SharedDeliveryCoordinator() {
+      mNumDelivs = 0;
+      mSharedDeliveryAllowed = true;
+    }
+  }
+
+  private final SharedDeliveryCoordinator mSharedDelivCoord = new SharedDeliveryCoordinator();
+
+  /**
+   * Puts mailbox in shared delivery mode. A shared delivery is delivery of a message to multiple
+   * recipients. Conflicting op on mailbox is disallowed while mailbox is in shared delivery mode.
+   * (See bug 2187) Conversely, a shared delivery may not start on a mailbox that is currently being
+   * operated on or when there is a pending op request. For example, thread A puts mailbox in shared
+   * delivery mode. Thread B then tries to backup the mailbox. Backup cannot start until thread A is
+   * done, but mailbox is immediately put into backup-pending mode. Thread C then tries to do
+   * another shared delivery on the mailbox, but is not allowed to do so because of thread B's
+   * pending backup request. A thread that calls this method must call endSharedDelivery() after
+   * delivering the message.
+   *
+   * @return true if shared delivery may begin; false if shared delivery may not begin because of a
+   *     pending backup request
+   */
+  public boolean beginSharedDelivery() {
+    synchronized (mSharedDelivCoord) {
+      assert (mSharedDelivCoord.mNumDelivs >= 0);
+      if (mSharedDelivCoord.mSharedDeliveryAllowed) {
+        mSharedDelivCoord.mNumDelivs++;
+        if (ZimbraLog.mailbox.isDebugEnabled()) {
+          ZimbraLog.mailbox.debug(
+              "# of shared deliv incr to "
+                  + mSharedDelivCoord.mNumDelivs
+                  + " for mailbox "
+                  + getId());
+        }
+        return true;
+      } else {
+        // If request for other ops is pending on this mailbox, don't allow
+        // any more shared deliveries from starting.
+        return false;
+      }
+    }
+  }
+
+  /**
+   * @see com.zimbra.cs.mailbox.Mailbox#beginSharedDelivery()
+   */
+  public void endSharedDelivery() {
+    synchronized (mSharedDelivCoord) {
+      mSharedDelivCoord.mNumDelivs--;
+      if (ZimbraLog.mailbox.isDebugEnabled()) {
+        ZimbraLog.mailbox.debug(
+            "# of shared deliv decr to "
+                + mSharedDelivCoord.mNumDelivs
+                + " for mailbox "
+                + getId());
+      }
+      assert (mSharedDelivCoord.mNumDelivs >= 0);
+      if (mSharedDelivCoord.mNumDelivs == 0) {
+        // Wake up any waiting backup thread.
+        mSharedDelivCoord.notifyAll();
+      }
+    }
+  }
+
+  void addIndexItemToCurrentChange(IndexItemEntry item) {
+    assert (lock.isWriteLockedByCurrentThread());
+    assert (currentChange().isActive());
+    currentChange().addIndexItem(item);
+  }
+
+  protected boolean needRedo(OperationContext octxt, RedoableOp recorder) {
+    // Don't generate redo data for changes made during mailbox version migrations.
+    if (!open && !(recorder instanceof CreateMailbox)) {
+      return false;
+    }
+    return octxt == null || octxt.needRedo();
+  }
+
+  /**
+   * Be very careful when changing code in this method. The order of almost every line of code is
+   * important to ensure correct redo logging and crash recovery.
+   *
+   * @param success true to commit the transaction, false to rollback
+   * @throws ServiceException error
+   */
+  public void endTransaction(boolean success) throws ServiceException {
+    assert !Thread.holdsLock(this) : "Use MailboxLock";
+    if (lock.isUnlocked()) {
+      ZimbraLog.mailbox.warn("transaction canceled because of lock failure");
+      assert (!success);
+      return;
+    }
+    PendingDelete deletes = null; // blob and index to delete
+    List<Object> rollbackDeletes = null; // blob to delete for failure cases
+    try {
+      if (!currentChange().isActive()) {
+        // would like to throw here, but it might cover another
+        // exception...
+        ZimbraLog.mailbox.warn(
+            "cannot end a transaction when not inside a transaction", new Exception());
+        return;
+      }
+      if (!currentChange().endChange()) {
+        return;
+      }
+      ServiceException exception = null;
+
+      if (success) {
+        List<IndexItemEntry> indexItems = currentChange().indexItems;
+        if (!indexItems.isEmpty()) {
+          assert (currentChange().writeChange);
+          // TODO: See bug 15072 - we need to clear mCurrentChange.indexItems (it is stored in a
+          // temporary) here,
+          // just in case item.reindex() recurses into a new transaction...
+          currentChange().indexItems = new ArrayList<>();
+          index.add(indexItems);
+        }
+
+        // update mailbox size, folder unread/message counts
+        try {
+          snapshotCounts();
+        } catch (ServiceException e) {
+          exception = e;
+          success = false;
+        }
+      }
+
+      DbConnection conn = currentChange().conn;
+
+      // Failure case is very simple.  Just rollback the database and cache
+      // and return.  We haven't logged anything to the redo log for this
+      // transaction, so no redo cleanup is necessary.
+      if (!success) {
+        DbPool.quietRollback(conn);
+        rollbackDeletes = rollbackCache(currentChange());
+        if (exception != null) {
+          throw exception;
+        }
+        return;
+      }
+
+      RedoableOp redoRecorder = currentChange().recorder;
+      boolean needRedo = needRedo(currentChange().octxt, redoRecorder);
+      // Log the change redo record for main transaction.
+      if (redoRecorder != null && needRedo) {
+        redoRecorder.log(true);
+      }
+      boolean dbCommitSuccess = false;
+      try {
+        // Commit the main transaction in database.
+        if (conn != null) {
+          try {
+            conn.commit();
+          } catch (Throwable t) {
+            // Any exception during database commit is a disaster
+            // because we don't know if the change is committed or
+            // not.  Force the server to abort.  Next restart will
+            // redo the operation to ensure the change is made and
+            // committed.  (bug 2121)
+            Zimbra.halt("Unable to commit database transaction.  Forcing server to abort.", t);
+          }
+        }
+        dbCommitSuccess = true;
+      } finally {
+        if (!dbCommitSuccess) {
+          // Write abort redo records to prevent the transactions from
+          // being redone during crash recovery.
+
+          // Write abort redo entries before doing database rollback.
+          // If we do rollback first and server crashes, crash
+          // recovery will try to redo the operation.
+          if (needRedo) {
+            if (redoRecorder != null) {
+              redoRecorder.abort();
+            }
+          }
+          DbPool.quietRollback(conn);
+          rollbackDeletes = rollbackCache(currentChange());
+          return;
+        }
+      }
+
+      if (needRedo) {
+        // Write commit record for main transaction. By writing the commit record for main
+        // transaction before
+        // calling MailItem.reindex(), we are guaranteed to see the commit-main record in the redo
+        // stream before
+        // commit-index record. This order ensures that during crash recovery the main transaction
+        // is redone
+        // before indexing. If the order were reversed, crash recovery would attempt to index an
+        // item which
+        // hasn't been created yet or would attempt to index the item with pre-modification value.
+        // The first
+        // case would result in a redo error, and the second case would index the wrong value.
+        if (redoRecorder != null) {
+          redoRecorder.commit();
+        }
+      }
+
+      boolean changeMade = currentChange().changeId != MailboxChange.NO_CHANGE;
+      deletes = currentChange().deletes; // keep a reference for cleanup
+      // deletes outside the lock
+      // We are finally done with database and redo commits. Cache update
+      // comes last.
+      commitCache(currentChange());
+
+      // Do deferred index check after commitCache to avoid nested db connection acquisitions.
+      // commitCache()
+      // will release the transaction's db connection before index.maybeIndexDeferredItems()
+      // acquires a new one
+      // down in its call stack.
+      if (changeMade) {
+        index.maybeIndexDeferredItems();
+      }
+    } finally {
+      lock.release();
+
+      // process cleanup deletes outside the lock as we support alternative blob stores for which a
+      // delete may
+      // entail a blocking network operation
+      if (deletes != null) {
+        if (!deletes.indexIds.isEmpty()) {
+          // delete any index entries associated with items deleted from db
+          index.delete(deletes.indexIds);
+        }
+        if (deletes.blobs != null) {
+          // delete any blobs associated with items deleted from db/index
+          StoreManager sm = StoreManager.getInstance();
+          for (MailboxBlob blob : deletes.blobs) {
+            sm.quietDelete(blob);
+          }
+        }
+      }
+      if (rollbackDeletes != null) {
+        StoreManager sm = StoreManager.getInstance();
+        for (Object obj : rollbackDeletes) {
+          if (obj instanceof MailboxBlob) {
+            sm.quietDelete((MailboxBlob) obj);
+          } else if (obj instanceof Blob) {
+            sm.quietDelete((Blob) obj);
+          }
+        }
+      }
+    }
+  }
+
+  public void suspendIndexing() {
+    if (null != index) {
+      index.setIndexingSuspended(true);
+    }
+  }
+
+  public void resumeIndexing() {
+    if (null != index) {
+      index.resumeIndexing();
+    }
+  }
+
+  public void resumeIndexingAndDrainDeferred() {
+    if (null != index) {
+      index.resumeIndexingAndDrainDeferred();
+    }
+  }
+
+  // if the incoming message has one of these flags, don't up our "new messages" counter
+  public static final int NON_DELIVERY_FLAGS =
+      Flag.BITMASK_DRAFT | Flag.BITMASK_FROM_ME | Flag.BITMASK_COPIED | Flag.BITMASK_DELETED;
+
+  private void snapshotCounts() throws ServiceException {
+    // for write ops, update the "new messages" count in the DB appropriately
+    OperationContext octxt = currentChange().octxt;
+    RedoableOp player = currentChange().getRedoPlayer();
+    RedoableOp recorder = currentChange().recorder;
+
+    if (recorder != null && (player == null || (octxt != null && !octxt.isRedo()))) {
+      assert (currentChange().writeChange);
+      boolean isNewMessage = recorder.getOperation() == MailboxOperation.CreateMessage;
+      if (isNewMessage) {
+        CreateMessage cm = (CreateMessage) recorder;
+        if (cm.getFolderId() == ID_FOLDER_SPAM || cm.getFolderId() == ID_FOLDER_TRASH) {
+          isNewMessage = false;
+        } else if ((cm.getFlags() & NON_DELIVERY_FLAGS) != 0) {
+          isNewMessage = false;
+        } else if (octxt != null && octxt.getSession() != null && !octxt.isDelegatedRequest(this)) {
+          isNewMessage = false;
+        }
+
+        if (isNewMessage) {
+          String folderList = getAccount().getPrefMailFoldersCheckedForNewMsgIndicator();
+
+          if (folderList != null) {
+            String[] folderIds = folderList.split(",");
+
+            isNewMessage = false;
+            for (String folderId : folderIds) {
+              if (cm.getFolderId() == Integer.parseInt(folderId)) {
+                isNewMessage = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (isNewMessage) {
+        currentChange().recent = mData.recentMessages + 1;
+      } else if (octxt != null && mData.recentMessages != 0) {
+        Session s = octxt.getSession();
+        if (s instanceof SoapSession
+            || (s instanceof SoapSession.DelegateSession
+                && ((SoapSession.DelegateSession) s).getParentSession().isOfflineSoapSession())) {
+          currentChange().recent = 0;
+        }
+      }
+    }
+
+    if (currentChange().isMailboxRowDirty(mData)) {
+      assert (currentChange().writeChange);
+      if (currentChange().recent != MailboxChange.NO_CHANGE) {
+        ZimbraLog.mailbox.debug("setting recent count to %d", currentChange().recent);
+      }
+      DbMailbox.updateMailboxStats(this);
+    }
+
+    boolean foldersTagsDirty = false;
+    if (currentChange().dirty != null && currentChange().dirty.hasNotifications()) {
+      assert (currentChange().writeChange);
+      if (currentChange().dirty.created != null) {
+        for (BaseItemInfo item : currentChange().dirty.created.values()) {
+          if (item instanceof Folder) {
+            Folder folder = (Folder) item;
+            foldersTagsDirty = true;
+            if (folder.getSize() != 0) {
+              folder.saveFolderCounts(false);
+            }
+          } else if (item instanceof Tag) {
+            Tag tag = (Tag) item;
+            foldersTagsDirty = true;
+            if (tag.isUnread()) {
+              tag.saveTagCounts();
+            }
+          }
+        }
+      }
+
+      if (currentChange().dirty.modified != null) {
+        for (Change change : currentChange().dirty.modified.values()) {
+          if (change.what instanceof Folder) {
+            foldersTagsDirty = true;
+            if ((change.why & (Change.UNREAD | Change.SIZE)) != 0) {
+              ((Folder) change.what).saveFolderCounts(false);
+            }
+          } else if (change.what instanceof Tag) {
+            foldersTagsDirty = true;
+            if ((change.why & Change.UNREAD | Change.SIZE) != 0) {
+              ((Tag) change.what).saveTagCounts();
+            }
+          } else if ((change.what instanceof MailItem)) {
+            if (change.what instanceof Conversation) {
+              uncache((MailItem) change.what);
+            } else {
+              cache((MailItem) change.what);
+            }
+          }
+        }
+      }
+
+      if (currentChange().dirty.deleted != null) {
+        for (Change change : currentChange().dirty.deleted.values()) {
+          if (change.what instanceof Folder || change.what instanceof Tag) {
+            foldersTagsDirty = true;
+            break;
+          }
+        }
+      }
+
+      if (foldersTagsDirty) {
+        cacheFoldersTagsToMemcached();
+      }
+    }
+
+    if (DebugConfig.checkMailboxCacheConsistency
+        && currentChange().dirty != null
+        && currentChange().dirty.hasNotifications()) {
+      if (currentChange().dirty.created != null) {
+        for (BaseItemInfo item : currentChange().dirty.created.values()) {
+          if (item instanceof MailItem) {
+            MailItem mi = (MailItem) item;
+            DbMailItem.consistencyCheck(mi, mi.mData, mi.encodeMetadata().toString());
+          }
+        }
+      }
+      if (currentChange().dirty.modified != null) {
+        for (Change change : currentChange().dirty.modified.values()) {
+          if (change.what instanceof MailItem) {
+            MailItem item = (MailItem) change.what;
+            DbMailItem.consistencyCheck(item, item.mData, item.encodeMetadata().toString());
+          }
+        }
+      }
+    }
+  }
+
+  private void commitCache(MailboxChange change) {
+    if (change == null) {
+      return;
+    }
+    ChangeNotification notification = null;
+
+    // save for notifications (below)
+    PendingLocalModifications dirty = null;
+    if (change.dirty != null && change.dirty.hasNotifications()) {
+      assert (lock.isWriteLockedByCurrentThread());
+      assert (currentChange().writeChange);
+      dirty = change.dirty;
+      change.dirty = new PendingLocalModifications();
+    }
+
+    Session source = change.octxt == null ? null : change.octxt.getSession();
+    assert (!change.hasChanges() || lock.isWriteLockedByCurrentThread());
+
+    try {
+      // the mailbox data has changed, so commit the changes
+      if (change.sync != null) {
+        mData.trackSync = change.sync;
+      }
+      if (change.imap != null) {
+        mData.trackImap = change.imap;
+      }
+      if (change.size != MailboxChange.NO_CHANGE) {
+        mData.size = change.size;
+      }
+      if (change.itemId != MailboxChange.NO_CHANGE) {
+        mData.lastItemId = change.itemId;
+      }
+      if (change.contacts != MailboxChange.NO_CHANGE) {
+        mData.contacts = change.contacts;
+      }
+      if (change.changeId != MailboxChange.NO_CHANGE && change.changeId > mData.lastChangeId) {
+        mData.lastChangeId = change.changeId;
+        mData.lastChangeDate = change.timestamp;
+      }
+      if (change.accessed != MailboxChange.NO_CHANGE) {
+        mData.lastWriteDate = change.accessed;
+      }
+      if (change.recent != MailboxChange.NO_CHANGE) {
+        mData.recentMessages = change.recent;
+      }
+      if (change.config != null) {
+        if (change.config.getSecond() == null) {
+          if (mData.configKeys != null) {
+            mData.configKeys.remove(change.config.getFirst());
+          }
+        } else {
+          if (mData.configKeys == null) {
+            mData.configKeys = new HashSet<>(1);
+          }
+          mData.configKeys.add(change.config.getFirst());
+        }
+      }
+
+      if (change.deletes != null && change.deletes.blobs != null) {
+        // remove cached messages
+        for (String digest : change.deletes.blobDigests) {
+          MessageCache.purge(digest);
+        }
+      }
+
+      // committed changes, so notify any listeners
+      if (dirty != null && dirty.hasNotifications()) {
+        try {
+          // try to get a copy of the changeset that *isn't* live
+          dirty = snapshotModifications(dirty);
+        } catch (ServiceException e) {
+          ZimbraLog.mailbox.warn("error copying notifications; will notify with live set", e);
+        }
+        try {
+          notification =
+              new ChangeNotification(
+                  getAccount(),
+                  dirty,
+                  change.octxt,
+                  mData.lastChangeId,
+                  change.getOperation(),
+                  change.timestamp);
+        } catch (ServiceException e) {
+          ZimbraLog.mailbox.warn("error getting account for the mailbox", e);
+        }
+      }
+    } catch (RuntimeException e) {
+      ZimbraLog.mailbox.error("ignoring error during cache commit", e);
+    } finally {
+      // keep our MailItem cache at a reasonable size
+      trimItemCache();
+      // make sure we're ready for the next change
+      change.reset();
+    }
+
+    if (notification != null) {
+      for (Session session : mListeners) {
+        try {
+          session.notifyPendingChanges(notification.mods, notification.lastChangeId, source);
+        } catch (RuntimeException e) {
+          ZimbraLog.mailbox.error("ignoring error during notification", e);
+        }
+      }
+      MailboxListener.notifyListeners(notification);
+    }
+  }
+
+  private List<Object> rollbackCache(MailboxChange change) {
+    if (change == null) {
+      return null;
+    }
+    try {
+      // rolling back changes, so purge dirty items from the various caches
+      for (Map<?, ?> map :
+          new Map[] {change.dirty.created, change.dirty.deleted, change.dirty.modified}) {
+        if (map != null) {
+          for (Object obj : map.values()) {
+            if (obj instanceof Change) {
+              obj = ((Change) obj).what;
+            }
+
+            if (obj instanceof Tag || obj == MailItem.Type.TAG) {
+              purge(MailItem.Type.TAG);
+            } else if (obj instanceof Folder || FOLDER_TYPES.contains(obj)) {
+              purge(MailItem.Type.FOLDER);
+            } else if (obj instanceof MailItem && change.itemCache != null) {
+              change.itemCache.remove(((MailItem) obj).getId());
+            }
+          }
+        }
+      }
+
+      // roll back any changes to external items
+      List<Object> deletes = new ArrayList<>(change.otherDirtyStuff.size());
+      for (Object obj : change.otherDirtyStuff) {
+        if (obj instanceof MailboxBlob || obj instanceof Blob) {
+          deletes.add(obj);
+        } else if (obj instanceof String) {
+          mConvHashes.remove(obj);
+        }
+      }
+      return deletes;
+    } catch (RuntimeException e) {
+      ZimbraLog.mailbox.error("ignoring error during cache rollback", e);
+      return null;
+    } finally {
+      // keep our MailItem cache at a reasonable size
+      trimItemCache();
+      // toss any pending changes to the Mailbox object and get ready for the next change
+      change.reset();
+    }
+  }
+
+  private void trimItemCache() {
+    try {
+      int sizeTarget =
+          mListeners.isEmpty() ? MAX_ITEM_CACHE_WITHOUT_LISTENERS : MAX_ITEM_CACHE_WITH_LISTENERS;
+      if (galSyncMailbox) {
+        sizeTarget = MAX_ITEM_CACHE_FOR_GALSYNC_MAILBOX;
+      }
+
+      ItemCache cache = currentChange().itemCache;
+      if (cache == null) {
+        return;
+      }
+
+      int excess = cache.size() - sizeTarget;
+      if (excess <= 0) {
+        return;
+      }
+
+      // cache the overflow to avoid the Iterator's ConcurrentModificationException
+      MailItem[] overflow = new MailItem[excess];
+      int i = 0;
+      for (MailItem item : cache.values()) {
+        overflow[i++] = item;
+        if (i >= excess) {
+          break;
+        }
+      }
+      // trim the excess; note that "uncache" can cascade and take out child items
+      while (--i >= 0) {
+        if (cache.size() <= sizeTarget) {
+          return;
+        }
+
+        try {
+          uncache(overflow[i]);
+        } catch (ServiceException e) {
+        }
+      }
+    } catch (RuntimeException e) {
+      ZimbraLog.mailbox.error("ignoring error during item cache trim", e);
+    }
+  }
+
+  public boolean attachmentsIndexingEnabled() throws ServiceException {
+    return getAccount().isAttachmentsIndexingEnabled();
+  }
+
+  private void logCacheActivity(Object key, MailItem.Type type, MailItem item) {
+    // The global item cache counter always gets updated
+    if (!isCachedType(type)) {
+      ZimbraPerf.COUNTER_MBOX_ITEM_CACHE.increment(item == null ? 0 : 100);
+    }
+
+    // the per-access log only gets updated when cache or perf debug logging is on
+    if (!ZimbraLog.cache.isDebugEnabled()) {
+      return;
+    }
+
+    if (item == null) {
+      ZimbraLog.cache.debug("Cache miss for item " + key + " in mailbox " + getId());
+      return;
+    }
+
+    // Don't log cache hits for folders, search folders and tags.  We always
+    // keep these in memory, so cache hits are not interesting.
+    if (isCachedType(type)) {
+      return;
+    }
+    ZimbraLog.cache.debug("Cache hit for %s %d in mailbox %d", type, key, getId());
+  }
+
+  @Override
+  public String toString() {
+    return MoreObjects.toStringHelper(this)
+        .add("id", mId)
+        .add("account", mData.accountId)
+        .add("lastItemId", mData.lastItemId)
+        .add("size", mData.size)
+        .toString();
+  }
+
+  public boolean dumpsterEnabled() {
+    boolean enabled = true;
+    try {
+      enabled = getAccount().isDumpsterEnabled();
+    } catch (ServiceException e) {
+    }
+    return enabled;
+  }
+
+  /** temporarily for bug 46549 */
+  public boolean isNewItemIdValid(int id) {
+    return id < 2 << 29;
+  }
+
+  /** Acquire an in process lock relevant for this type of MailboxStore */
+  @Override
+  public void lock(boolean write) {
+    lock.lock(write);
+  }
+
+  /** Release an in process lock relevant for this type of MailboxStore */
+  @Override
+  public void unlock() {
+    lock.release();
+  }
+
+  @Override
+  public void noOp() throws ServiceException {
+    // do nothing
+  }
+
+  /*
+   * This method resets defalult calendar id to ID_FOLDER_CALENDAR in pref
+   */
+
+}

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ~ SPDX-FileCopyrightText: 2023 Zextras <https://www.zextras.com>
+  ~
+  ~ SPDX-License-Identifier: GPL-2.0-only
+  -->
+
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <parent>
+    <artifactId>zm-mailbox</artifactId>
+    <groupId>com.zextras</groupId>
+    <version>${revision}${changelist}</version>
+  </parent>
+  <modelVersion>4.0.0</modelVersion>
+  <description>This project includes dependencies under WEB-INF/lib according to old Ant + Ivy
+    build. These are dependencies required only at runtime, but how/by who is a mystery.
+  </description>
+  <artifactId>store-extra-runtime-dependencies</artifactId>
+  <packaging>pom</packaging>
+
+  <properties>
+    <config.dir>${project.basedir}/conf</config.dir>
+  </properties>
+  <!-- Dependencies provided by no one (but who requires them on installation?) -->
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.lucene</groupId>
+      <artifactId>lucene-smartcn</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.xmlgraphics</groupId>
+      <artifactId>batik-i18n</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.ws.xmlschema</groupId>
+      <artifactId>xmlschema-core</artifactId>
+    </dependency>
+    <dependency>
+      <artifactId>stax2-api</artifactId>
+      <groupId>org.codehaus.woodstox</groupId>
+    </dependency>
+    <dependency>
+      <artifactId>neethi</artifactId>
+      <groupId>org.apache.neethi</groupId>
+    </dependency>
+    <dependency>
+      <artifactId>woodstox-core-asl</artifactId>
+      <groupId>org.codehaus.woodstox</groupId>
+    </dependency>
+    <dependency>
+      <artifactId>wsdl4j</artifactId>
+      <groupId>wsdl4j</groupId>
+    </dependency>
+    <dependency>
+      <artifactId>jackson-dataformat-smile</artifactId>
+      <groupId>com.fasterxml.jackson.dataformat</groupId>
+    </dependency>
+    <dependency>
+      <artifactId>xz</artifactId>
+      <groupId>org.tukaani</groupId>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>flatten-maven-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+
+</project>

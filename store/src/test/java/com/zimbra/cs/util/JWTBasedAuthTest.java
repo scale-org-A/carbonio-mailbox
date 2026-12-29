@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.cs.util;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.google.common.primitives.Bytes;
+import com.zextras.mailbox.MailboxTestSuite;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.AccountConstants;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.HeaderConstants;
+import com.zimbra.common.util.Constants;
+import com.zimbra.cs.account.Account;
+import com.zimbra.cs.account.AccountServiceException.AuthFailedServiceException;
+import com.zimbra.cs.account.AuthToken;
+import com.zimbra.cs.account.AuthToken.TokenType;
+import com.zimbra.cs.account.AuthToken.Usage;
+import com.zimbra.cs.account.AuthTokenException;
+import com.zimbra.cs.account.AuthTokenKey;
+import com.zimbra.cs.account.AuthTokenProperties;
+import com.zimbra.cs.account.AuthTokenUtil;
+import com.zimbra.cs.account.ZimbraJWToken;
+import com.zimbra.cs.account.auth.AuthMechanism.AuthMech;
+import com.zimbra.cs.service.AuthProvider;
+import com.zimbra.cs.service.AuthProviderException;
+import com.zimbra.cs.service.UserServlet;
+import com.zimbra.cs.service.UserServletContext;
+import com.zimbra.cs.service.UserServletException;
+import com.zimbra.cs.service.util.JWTUtil;
+import com.zimbra.cs.service.util.UserServletUtil;
+import com.zimbra.cs.servlet.ZimbraQoSFilter;
+import com.zimbra.soap.SoapServlet;
+import io.jsonwebtoken.Claims;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+import javax.servlet.ServletException;
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import org.apache.commons.codec.binary.Base64;
+import org.apache.commons.codec.binary.StringUtils;
+import org.apache.commons.lang3.RandomStringUtils;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+public class JWTBasedAuthTest extends MailboxTestSuite {
+
+	private Account acct;
+
+	@BeforeEach
+	public void setup() throws ServiceException {
+		acct = createAccount().create();
+	}
+
+	@Test
+	void testGenerateJWTusingProvider() throws Exception {
+		AuthToken at = AuthProvider.getAuthToken(acct, TokenType.JWT);
+		validateJWT(at, acct.getId());
+	}
+
+	@Test
+	void testAccountAndUsageJWT() throws ServiceException {
+		AuthToken at = AuthProvider.getAuthToken(acct, Usage.AUTH, TokenType.JWT);
+		validateJWT(at, acct.getId());
+	}
+
+	@Test
+	void testAccountAndExpiresJWT() throws AuthProviderException {
+		AuthToken at = AuthProvider.getAuthToken(acct, 0, TokenType.JWT);
+		validateJWT(at, acct.getId());
+	}
+
+	// negative case
+	@Test
+	void testNegativeValdiate() {
+		String token = "abc.dev.xyz";
+		try {
+			JWTUtil.validateJWT(token, "abcd");
+		} catch (AuthFailedServiceException afse) {
+			assertEquals(afse.getReason(), "Malformed JWT received");
+		} catch (ServiceException e) {
+			fail("testNegativeValdiate failed");
+		}
+	}
+
+	private void validateJWT(AuthToken at, String acctId) {
+		String jwt;
+		try {
+			Element response = new Element.XMLElement(AccountConstants.AUTH_RESPONSE);
+			at.encodeAuthResp(response, false);
+			jwt = response.getElement(AccountConstants.E_AUTH_TOKEN).getText();
+			String[] jwtClaims = jwt.split("\\.");
+			String jwtBody = StringUtils.newStringUtf8(Base64.decodeBase64(jwtClaims[1]));
+			assertTrue(jwtBody.contains(acctId));
+		} catch (ServiceException e) {
+			fail("validation failed");
+		}
+	}
+
+	private String generateJWT(Account acct, String salt)
+			throws AuthFailedServiceException, AuthTokenException {
+		AuthTokenKey atkey = AuthTokenUtil.getCurrentKey();
+		byte[] jwtKey = Bytes.concat(atkey.getKey(), salt.getBytes());
+		long issuedAt = System.currentTimeMillis();
+		long expires = issuedAt + 3600000;
+		AuthTokenProperties properties = new AuthTokenProperties(acct, false, null, expires, null,
+				Usage.AUTH);
+		return JWTUtil.generateJWT(jwtKey, salt, issuedAt, properties, atkey.getVersion());
+	}
+
+	@Test
+	void testGenerateAndValidateJWT() {
+		try {
+			String salt = "s1";
+			String salts = "s2|s3|s1";
+			Claims claims = JWTUtil.validateJWT(generateJWT(acct, salt), salts);
+			assertEquals(acct.getId(), claims.getSubject());
+		} catch (ServiceException | AuthTokenException e) {
+			e.printStackTrace();
+			fail("testGenerateAndValidateJWT failed");
+		}
+	}
+
+	@Test
+	void testGetSaltSoapContext() {
+		Element soapCtxt = Mockito.mock(Element.class);
+		String salt = "s1";
+		Mockito.when(soapCtxt.getAttribute(HeaderConstants.E_JWT_SALT, null)).thenReturn(salt);
+		String saltFound = JWTUtil.getSalt(soapCtxt, null);
+		assertEquals(salt, saltFound);
+	}
+
+	@Test
+	void testGetSaltCookie() {
+		HttpServletRequest req = Mockito.mock(HttpServletRequest.class);
+		Cookie cookies[] = new Cookie[1];
+		String salt = "s1";
+		Cookie cookie = new Cookie("ZM_JWT", salt);
+		cookie.setHttpOnly(true);
+		cookies[0] = cookie;
+		Mockito.when(req.getCookies()).thenReturn(cookies);
+		
+		Map<String, Object> engineCtxt = new HashMap<String, Object>();
+		engineCtxt.put(SoapServlet.SERVLET_REQUEST, req);
+		String saltFound = JWTUtil.getSalt(null, engineCtxt);
+		assertEquals(salt, saltFound);
+	}
+
+	@Test
+	void testClearSalt() {
+		String salt = "s1";
+		String zmJWTCookieValue = "s2|s3|s1";
+		assertEquals("s2|s3", JWTUtil.clearSalt(zmJWTCookieValue, salt));
+		zmJWTCookieValue = "s2|s1|s3";
+		assertEquals("s2|s3", JWTUtil.clearSalt(zmJWTCookieValue, salt));
+		zmJWTCookieValue = "s1|s2|s3";
+		assertEquals("s2|s3", JWTUtil.clearSalt(zmJWTCookieValue, salt));
+		zmJWTCookieValue = "s1";
+		assertEquals("", JWTUtil.clearSalt(zmJWTCookieValue, salt));
+		zmJWTCookieValue = "s2|s3|s4";
+		assertEquals("s2|s3|s4", JWTUtil.clearSalt(zmJWTCookieValue, salt));
+	}
+
+	@Test
+	void testGetJWToken() {
+		try {
+			String salt = "s1";
+			String salts = "s2|s3|s1";
+			AuthTokenKey atkey = AuthTokenUtil.getCurrentKey();
+			byte[] jwtKey = Bytes.concat(atkey.getKey(), salt.getBytes());
+			long issuedAt = System.currentTimeMillis();
+			long expires = issuedAt + 3600000;
+			AuthTokenProperties properties = new AuthTokenProperties(acct, true, null, expires,
+					AuthMech.zimbra, Usage.AUTH);
+			String jwt = JWTUtil.generateJWT(jwtKey, salt, issuedAt, properties, atkey.getVersion());
+			AuthToken at = ZimbraJWToken.getJWToken(jwt, salts);
+			assertEquals(acct.getId(), at.getAccountId());
+			assertEquals(Usage.AUTH, at.getUsage());
+			assertEquals(expires / 1000, at.getExpires() / 1000);
+			assertEquals(AuthMech.zimbra, at.getAuthMech());
+			assertFalse(at.isAdmin());
+		} catch (ServiceException | AuthTokenException e) {
+			e.printStackTrace();
+			fail("testGenerateAndValidateJWT failed");
+		}
+	}
+
+	@Test
+	void testGetJWTSalt() {
+		try {
+			String salt = "s1";
+			String jwt = generateJWT(acct, salt);
+			String jwtSalt = JWTUtil.getJWTSalt(jwt);
+			assertEquals(salt, jwtSalt);
+		} catch (ServiceException | AuthTokenException e) {
+			e.printStackTrace();
+			fail("testGetJWTSalt failed");
+		}
+	}
+
+	@Test
+	void testUserServletJWTFlowWithAuthHeader()
+			throws ServiceException, UserServletException, AuthTokenException, ServletException, IOException {
+		UserServletContext context = mockServletConext(acct, false);
+		UserServletUtil.getAccount(context);
+		assertNotNull(context.authToken);
+		assertEquals(acct.getId(), context.authToken.getAccountId());
+	}
+
+	@Test
+	void testUserServletJWTFlowWithJWTQueryParam()
+			throws ServiceException, UserServletException, AuthTokenException, ServletException, IOException {
+		UserServletContext context = mockServletConext(acct, true);
+		UserServletUtil.getAccount(context);
+		assertNotNull(context.authToken);
+		assertEquals(acct.getId(), context.authToken.getAccountId());
+	}
+
+	private UserServletContext mockServletConext(Account acct, boolean queryParamFlow)
+			throws ServiceException, AuthTokenException, UserServletException {
+		HttpServletRequest req = Mockito.mock(HttpServletRequest.class);
+		HttpServletResponse resp = Mockito.mock(HttpServletResponse.class);
+		UserServlet usrSrv = Mockito.mock(UserServlet.class);
+		Cookie cookies[] = new Cookie[1];
+		String salt = "s1";
+		Cookie cookie = new Cookie("ZM_JWT", salt);
+		cookie.setHttpOnly(true);
+		cookies[0] = cookie;
+		int port = 7071;
+		String jwt = generateJWT(acct, salt);
+		String jwtQP = queryParamFlow ? "auth=jwt&zjwt=" + jwt : "auth=jwt";
+		Mockito.when(req.getQueryString()).thenReturn(jwtQP);
+		Mockito.when(req.getPathInfo()).thenReturn("/" + acct.getName() + "/contacts");
+		Mockito.when(req.getCookies()).thenReturn(cookies);
+		Mockito.when(req.getLocalPort()).thenReturn(port);
+		jwt = queryParamFlow ? null : "Bearer " + jwt;
+		Mockito.when(req.getHeader(Constants.AUTH_HEADER)).thenReturn(jwt);
+		
+		UserServletContext context = new UserServletContext(req, resp, usrSrv);
+		return context;
+	}
+
+	@Test
+	void testZimbraQoSFilterExtractUserId() throws AuthFailedServiceException, AuthTokenException {
+		HttpServletRequest req = Mockito.mock(HttpServletRequest.class);
+		Cookie cookies[] = new Cookie[1];
+		String salt = "s1";
+		Cookie cookie = new Cookie("ZM_JWT", salt);
+		cookie.setHttpOnly(true);
+		cookies[0] = cookie;
+		String jwt = generateJWT(acct, salt);
+		Mockito.when(req.getCookies()).thenReturn(cookies);
+		Mockito.when(req.getHeader(Constants.AUTH_HEADER)).thenReturn("Bearer " + jwt);
+		int port = 7071;
+		Mockito.when(req.getLocalPort()).thenReturn(port);
+		
+		String accountId = ZimbraQoSFilter.extractUserId(req);
+		assertEquals(acct.getId(), accountId);
+	}
+
+	@Test
+	void testJWTCookieSizeLimit() {
+		HttpServletRequest req = Mockito.mock(HttpServletRequest.class);
+		HttpServletResponse resp = Mockito.mock(HttpServletResponse.class);
+		Cookie cookies[] = new Cookie[1];
+		String generatedSalt = RandomStringUtils.random(4095, true, true);
+		Cookie cookie = new Cookie("ZM_JWT", generatedSalt);
+		cookie.setHttpOnly(true);
+		cookies[0] = cookie;
+		try {
+			Mockito.when(req.getCookies()).thenReturn(cookies);
+			
+			ZimbraJWToken jwt = new ZimbraJWToken(acct);
+			jwt.encode(req, resp, false);
+			fail("testJWTCookieSize failed");
+		} catch (AuthFailedServiceException e) {
+			assertEquals("JWT Cookie size limit exceeded", e.getReason());
+		} catch (ServiceException e) {
+			fail("testJWTCookieSize failed");
+		}
+	}
+}

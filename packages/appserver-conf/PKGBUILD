@@ -1,0 +1,34 @@
+pkgname="carbonio-appserver-conf"
+pkgver="4.42.3"
+pkgrel="1"
+pkgdesc="Carbonio Mailbox Service Configuration"
+arch=('any')
+maintainer="Zextras <packages@zextras.com>"
+copyright=(
+  "2022-2024, Zextras <https://www.zextras.com>"
+  "2022, Synacor, Inc."
+)
+license=(
+  "GPL-2.0-only"
+)
+url="https://github.com/zextras"
+section="mail"
+priority="optional"
+
+package() {
+  cd "${repodir}"
+  gunzip -dc store/conf/common/common-passwords.gz >common-passwords.txt
+
+  install -D "store/conf/globs2" \
+    "${pkgdir}/opt/zextras/conf/globs2"
+  install -D "store/conf/magic" \
+    "${pkgdir}/opt/zextras/conf/magic"
+  install -D "store/conf/magic.zimbra" \
+    "${pkgdir}/opt/zextras/conf/magic.zimbra"
+  install -D "store/conf/globs2.zimbra" \
+    "${pkgdir}/opt/zextras/conf/globs2.zimbra"
+  install -D "store/conf/contacts/contact-fields.xml" \
+    "${pkgdir}/opt/zextras/conf/contact-fields.xml"
+  install -D "common-passwords.txt" \
+    "${pkgdir}/opt/zextras/conf/common-passwords.txt"
+}

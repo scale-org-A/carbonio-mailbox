@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.client;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+
+import com.zimbra.client.event.ZModifyContactEvent;
+import com.zimbra.client.event.ZModifyEvent;
+import com.zimbra.common.mailbox.ContactConstants;
+import com.zimbra.common.mailbox.ItemIdentifier;
+import com.zimbra.common.mailbox.MailItemType;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.MailConstants;
+
+public class ZContactHit implements ZImapSearchHit {
+
+    private String mId;
+    private String mFlags;
+    private String mTagIds;
+    private String mSortField;
+    private String mFileAsStr;
+    private String mEmail, mEmail2, mEmail3, mWorkEmail1, mWorkEmail2, mWorkEmail3;
+    private String mRevision;
+    private String mFolderId;
+    private String mType;
+    private String mDlist;
+    private long mMetaDataDate;
+    private long mDate;
+    private String mFullName;
+    private String mFileAs;
+    private String mNickname;
+    private String mNamePrefix;
+    private String mFirstName;
+    private String mPhoneticFirstName;
+    private String mMiddleName;
+    private String mMaidenName;
+    private String mLastName;
+    private String mPhoneticLastName;
+    private String mNameSuffix;
+    private String mCompany;
+    private String mPhoneticCompany;
+    private Map<String, String> mAttrs;
+    private Map<String, ZContactAttachmentInfo> mAttachments;
+    private int imapUid;
+    private int modSeq;
+
+    public static class ZContactAttachmentInfo {
+        private String mContentType;
+        private String mFileName;
+        private String mPart;
+        private long mLength;
+
+        public ZContactAttachmentInfo(String part, String fileName, String contentType, long length) {
+            mPart = part;
+            mFileName = fileName;
+            mContentType = contentType;
+            mLength = length;
+        }
+
+    }
+
+    public ZContactHit(Element e) throws ServiceException {
+        mId = e.getAttribute(MailConstants.A_ID);
+        mFlags = e.getAttribute(MailConstants.A_FLAGS, null);
+        mTagIds = e.getAttribute(MailConstants.A_TAGS, null);
+        mSortField = e.getAttribute(MailConstants.A_SORT_FIELD, null);
+        mFileAsStr = e.getAttribute(MailConstants.A_FILE_AS_STR, null);
+        mRevision = e.getAttribute(MailConstants.A_REVISION, null);
+        mFolderId = e.getAttribute(MailConstants.A_FOLDER,null);
+        mDate = e.getAttributeLong(MailConstants.A_DATE, 0);
+        mMetaDataDate = e.getAttributeLong(MailConstants.A_CHANGE_DATE, 0) * 1000;
+        imapUid = e.getAttributeInt(MailConstants.A_IMAP_UID, -1);
+        modSeq = e.getAttributeInt(MailConstants.A_MODIFIED_SEQUENCE, -1);
+
+        HashMap<String, String> attrs = new HashMap<>();
+        HashMap<String, ZContactAttachmentInfo> attachments = new HashMap<>();
+
+        for (Element attrEl : e.listElements(MailConstants.E_ATTRIBUTE)) {
+            String name = attrEl.getAttribute(MailConstants.A_ATTRIBUTE_NAME);
+            String part = attrEl.getAttribute(MailConstants.A_PART, null);
+            if (part != null) {
+                String fileName = attrEl.getAttribute(MailConstants.A_CONTENT_FILENAME, null);
+                String contentType = attrEl.getAttribute(MailConstants.A_CONTENT_TYPE, null);
+                long size = attrEl.getAttributeLong(MailConstants.A_SIZE, 0);
+                attachments.put(name, new ZContactAttachmentInfo(part, fileName, contentType, size));
+            } else {
+                attrs.put(name, attrEl.getText());
+            }
+        }
+
+        mAttrs = Collections.unmodifiableMap(attrs);
+        mAttachments = Collections.unmodifiableMap(attachments);
+        mEmail = attrs.get(ContactConstants.A_email);
+        mEmail2 = attrs.get(ContactConstants.A_email2);
+        mEmail3 = attrs.get(ContactConstants.A_email3);
+        mWorkEmail1 = attrs.get(ContactConstants.A_workEmail1);
+        mWorkEmail2 = attrs.get(ContactConstants.A_workEmail2);
+        mWorkEmail3 = attrs.get(ContactConstants.A_workEmail3);
+
+        mDlist = attrs.get(ContactConstants.A_dlist);
+        mFullName = attrs.get(ContactConstants.A_fullName);
+        mFileAs = attrs.get(ContactConstants.A_fileAs);
+        mNickname = attrs.get(ContactConstants.A_nickname);
+        mNamePrefix = attrs.get(ContactConstants.A_namePrefix);
+        mFirstName = attrs.get(ContactConstants.A_firstName);
+        mPhoneticFirstName = attrs.get(ContactConstants.A_phoneticFirstName);
+        mMiddleName = attrs.get(ContactConstants.A_middleName);
+        mMaidenName = attrs.get(ContactConstants.A_maidenName);
+        mLastName = attrs.get(ContactConstants.A_lastName);
+        mPhoneticLastName = attrs.get(ContactConstants.A_phoneticLastName);
+        mNameSuffix = attrs.get(ContactConstants.A_nameSuffix);
+        mCompany= attrs.get(ContactConstants.A_company);
+        mPhoneticCompany= attrs.get(ContactConstants.A_phoneticCompany);
+        mType = attrs.get(ContactConstants.A_type);
+    }
+
+  @Override
+    public ObjectNode toObjectNode() {
+        ObjectNode jo = JsonNodeFactory.instance.objectNode();
+        if (mId != null) jo.put("id", mId);
+        if (mTagIds != null) jo.put("tags", mTagIds);
+        if (mFlags != null) jo.put("flags", mFlags);
+        if (mSortField != null) jo.put("sortField", mSortField);
+        if (mType != null) jo.put("type", mType);
+        jo.put("date", mDate);
+        if (mFileAsStr != null) jo.put("fileAsStr", mFileAsStr);
+        if (mRevision != null) jo.put("revision", mRevision);
+        if (mFolderId != null) jo.put("folderId", mFolderId);
+        if (mDlist != null) jo.put(ContactConstants.A_dlist, mDlist);
+        if (mEmail != null) jo.put(ContactConstants.A_email, mEmail);
+        if (mEmail2 != null) jo.put(ContactConstants.A_email2, mEmail2);
+        if (mEmail3 != null) jo.put(ContactConstants.A_email3, mEmail3);
+        if (mWorkEmail1 != null) jo.put(ContactConstants.A_workEmail1, mWorkEmail1);
+        if (mWorkEmail2 != null) jo.put(ContactConstants.A_workEmail2, mWorkEmail2);
+        if (mWorkEmail3 != null) jo.put(ContactConstants.A_workEmail3, mWorkEmail3);
+        if (mFullName != null) jo.put(ContactConstants.A_fullName, mFullName);
+        ZObjectNode.putMap(jo, "attrs", mAttrs);
+        return jo;
+    }
+
+    @Override
+    public String toString() {
+        return String.format("[ZContactHit %s]", mId);
+    }
+
+  public String getEmail() {
+        return mEmail;
+    }
+
+    public String getEmail2() {
+        return mEmail2;
+    }
+
+    public String getEmail3() {
+        return mEmail3;
+    }
+
+  public String getFileAsStr() {
+        return mFileAsStr;
+    }
+
+  @Override
+    public String getId() {
+        return mId;
+    }
+
+  @Override
+    public String getSortField() {
+        return mSortField;
+    }
+
+  public long getDate() {
+        return mDate;
+    }
+
+  @Override
+    public void modifyNotification(ZModifyEvent event) throws ServiceException {
+        if (event instanceof ZModifyContactEvent) {
+            ZModifyContactEvent cevent = (ZModifyContactEvent) event;
+            if (cevent.getId().equals(mId)) {
+                mTagIds = cevent.getTagIds(mTagIds);
+                mFolderId = cevent.getFolderId(mFolderId);
+                mFlags = cevent.getFlags(mFlags);
+                mRevision = cevent.getRevision(mRevision);
+                mFileAsStr = cevent.getFileAsStr(mFileAsStr);
+                mEmail = cevent.getEmail(mEmail);
+                mEmail2 = cevent.getEmail(mEmail2);
+                mEmail3 = cevent.getEmail(mEmail3);
+                //mMetaDataChangedDate = cevent.getMetaDataChangedDate(mMetaDataChangedDate);
+                Map<String, String> attrs = cevent.getAttrs(null);
+                String dlist = attrs != null ? attrs.get(ContactConstants.A_dlist) : null;
+                if (dlist != null) mDlist = dlist;
+                mFullName = get(attrs, ContactConstants.A_fullName, mFullName);
+                mFileAs = get(attrs, ContactConstants.A_fileAs, mFileAs);
+                mNickname = get(attrs, ContactConstants.A_nickname, mNickname);
+                mFirstName = get(attrs, ContactConstants.A_firstName, mFirstName);
+                mPhoneticFirstName = get(attrs, ContactConstants.A_phoneticFirstName, mPhoneticFirstName);
+                mLastName = get(attrs, ContactConstants.A_lastName, mLastName);
+                mPhoneticLastName = get(attrs, ContactConstants.A_phoneticLastName, mPhoneticLastName);
+                mCompany = get(attrs, ContactConstants.A_company, mCompany);
+                mPhoneticCompany = get(attrs, ContactConstants.A_phoneticCompany, mPhoneticCompany);
+                mAttrs = cevent.getAttrs(mAttrs);
+            }
+        }
+    }
+
+    private String get(Map<String,String> attrs, String key, String defaultValue) {
+        String value = attrs != null ? attrs.get(key) : null;
+        return value != null ? value : defaultValue;
+    }
+
+    @Override
+    public int getItemId() throws ServiceException {
+        return new ItemIdentifier(mId,  null).id;
+    }
+
+    @Override
+    public int getParentId() throws ServiceException {
+        return -1;
+    }
+
+    @Override
+    public int getModifiedSequence() throws ServiceException {
+        return modSeq;
+    }
+
+    @Override
+    public MailItemType getMailItemType() throws ServiceException {
+        return MailItemType.CONTACT;
+    }
+
+    @Override
+    public int getImapUid() throws ServiceException {
+        return imapUid;
+    }
+
+    @Override
+    public int getFlagBitmask() throws ServiceException {
+        return ZItem.Flag.toBitmask(mFlags);
+    }
+
+    @Override
+    public String[] getTags() throws ServiceException {
+        return mTagIds == null ? null : mTagIds.split(",");
+    }
+}

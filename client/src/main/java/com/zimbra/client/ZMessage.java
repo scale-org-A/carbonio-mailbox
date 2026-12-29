@@ -1,0 +1,409 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.client;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.InputStream;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import com.zimbra.client.event.ZModifyMessageEvent;
+import com.zimbra.common.mailbox.MailItemType;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.MailConstants;
+import com.zimbra.common.util.ZimbraLog;
+
+public class ZMessage extends ZBaseItem implements ToZJSONObject {
+
+    private final String mSubject;
+    private final String mFragment;
+    private String mFolderId;
+    private String mConversationId;
+    private final String mPartName;
+    private final long mReceivedDate;
+    private final long mSentDate;
+    private final String mMessageIdHeader;
+    private final List<ZEmailAddress> mAddresses;
+    private ZMimePart mMimeStructure;
+    private String mContent;
+    private String mContentURL;
+    private final long mSize;
+    private final String mReplyType;
+    private final String mInReplyTo;
+    private final String mOrigId;
+    private ZInvite mInvite;
+    private ZShare mShare;
+    private final Map<String, String> mReqHdrs;
+    private final String mIdentityId;
+    private final long mAutoSendTime;
+
+    public ZMessage(Element e, ZMailbox zmailbox) throws ServiceException {
+        super(e.getAttribute(MailConstants.A_ID),
+                e.getAttributeInt(MailConstants.A_IMAP_UID, -1),
+                e.getAttributeInt(MailConstants.A_MODIFIED_SEQUENCE, 0));
+        mMailbox = zmailbox;
+        mFlags = e.getAttribute(MailConstants.A_FLAGS, null);
+        mTagIds = e.getAttribute(MailConstants.A_TAGS, null);
+        mReplyType = e.getAttribute(MailConstants.A_REPLY_TYPE, null);
+        mOrigId = e.getAttribute(MailConstants.A_ORIG_ID, null);
+        mSubject = e.getAttribute(MailConstants.E_SUBJECT, null);
+        mFragment = e.getAttribute(MailConstants.E_FRAG, null);
+        mMessageIdHeader = e.getAttribute(MailConstants.E_MSG_ID_HDR, null);
+        mInReplyTo = e.getAttribute(MailConstants.E_IN_REPLY_TO, null);
+
+        mReceivedDate = e.getAttributeLong(MailConstants.A_DATE, 0);
+        mSentDate = e.getAttributeLong(MailConstants.A_SENT_DATE, 0);
+        mFolderId = e.getAttribute(MailConstants.A_FOLDER, null);
+        mConversationId = e.getAttribute(MailConstants.A_CONV_ID, null);
+        mPartName = e.getAttribute(MailConstants.A_PART, null);
+        mSize = e.getAttributeLong(MailConstants.A_SIZE, -1);
+        mIdentityId = e.getAttribute(MailConstants.A_IDENTITY_ID, null);
+        mAutoSendTime = e.getAttributeLong(MailConstants.A_AUTO_SEND_TIME, 1);
+        Element content = e.getOptionalElement(MailConstants.E_CONTENT);
+        if (content != null) {
+            mContent = content.getText();
+            mContentURL = content.getAttribute(MailConstants.A_URL, null);
+        }
+
+        mAddresses = new ArrayList<>();
+        for (Element emailEl: e.listElements(MailConstants.E_EMAIL)) {
+            mAddresses.add(new ZEmailAddress(emailEl));
+        }
+
+        //request headers
+        mReqHdrs = new HashMap<>();
+        List<Element.KeyValuePair> hdrs = e.listKeyValuePairs(MailConstants.A_HEADER, MailConstants.A_ATTRIBUTE_NAME);
+        if (hdrs != null) {
+            for (Element.KeyValuePair hdr : hdrs) {
+                mReqHdrs.put(hdr.getKey(), hdr.getValue());
+            }
+        }
+
+        Element mp = e.getOptionalElement(MailConstants.E_MIMEPART);
+        if (mp != null)
+            mMimeStructure = new ZMimePart(null, mp);
+
+        Element inviteEl = e.getOptionalElement(MailConstants.E_INVITE);
+        if (inviteEl != null)
+            mInvite = new ZInvite(inviteEl);
+
+        Element shrEl = e.getOptionalElement("shr");
+        if (shrEl != null) {
+            String shareContent = shrEl.getAttribute(MailConstants.E_CONTENT);
+            if (shareContent != null) {
+                mShare = ZShare.parseXml(shareContent);
+            }
+        }
+    }
+
+    public void modifyNotification(ZModifyMessageEvent mevent) throws ServiceException {
+        if (mevent.getId().equals(mId)) {
+            mFlags = mevent.getFlags(mFlags);
+            mTagIds = mevent.getTagIds(mTagIds);
+            mFolderId = mevent.getFolderId(mFolderId);
+            mConversationId = mevent.getConversationId(mConversationId);
+        }
+    }
+
+	/**
+     *
+     * @return invite object if this message contains an invite, null otherwise.
+     */
+    public ZInvite getInvite() {
+        return mInvite;
+    }
+
+	@Override
+    public long getSize() {
+        return mSize;
+    }
+
+    @Override
+    public String getId() {
+        return mId;
+    }
+
+  @Override
+    public ObjectNode toObjectNode() {
+        ObjectNode zjo = JsonNodeFactory.instance.objectNode();
+        if (mId != null) zjo.put("id", mId);
+        if (mFlags != null) zjo.put("flags", mFlags);
+        if (mTagIds != null) zjo.put("tagIds", mTagIds);
+        if (mInReplyTo != null) zjo.put("inReplyTo", mInReplyTo);
+        if (mOrigId != null) zjo.put("originalId", mOrigId);
+        if (mSubject != null) zjo.put("subject", mSubject);
+        if (mFragment != null) zjo.put("fragment", mFragment);
+        if (mPartName != null) zjo.put("partName", mPartName);
+        if (mMessageIdHeader != null) zjo.put("messageIdHeader", mMessageIdHeader);
+        zjo.put("receivedDate", mReceivedDate);
+        zjo.put("sentDate", mSentDate);
+        if (mFolderId != null) zjo.put("folderId", mFolderId);
+        if (mConversationId != null) zjo.put("conversationId", mConversationId);
+        zjo.put("size", mSize);
+        if (mContent != null) zjo.put("content", mContent);
+        if (mContentURL != null) zjo.put("contentURL", mContentURL);
+        ZObjectNode.put(zjo, "addresses", mAddresses);
+        if (mMimeStructure != null) zjo.set("mimeStructure", mMimeStructure.toObjectNode());
+        if (mInvite != null) zjo.set("invite", mInvite.toObjectNode());
+        if (mShare != null) zjo.set("share", mShare.toObjectNode());
+        zjo.put("isInvite", getInvite() != null);
+        zjo.put("hasAttachment", hasAttachment());
+        zjo.put("hasFlags", hasFlags());
+        zjo.put("hasTags", hasTags());
+        zjo.put("isDeleted", isDeleted());
+        zjo.put("isDraft", isDraft());
+        zjo.put("isFlagged", isFlagged());
+        zjo.put("isHighPriority", isHighPriority());
+        zjo.put("isLowPriority", isLowPriority());
+        zjo.put("isForwarded", isForwarded());
+        zjo.put("isNotificationSent", isNotificationSent());
+        zjo.put("isRepliedTo", isRepliedTo());
+        zjo.put("isSentByMe", isSentByMe());
+        zjo.put("isUnread", isUnread());
+        if (mIdentityId != null) zjo.put("idnt", mIdentityId);
+        if (imapUid >= 0) {
+            zjo.put("imapUid", imapUid);
+        }
+        ZObjectNode.putMap(zjo, "requestHeaders", mReqHdrs);
+        return zjo;
+    }
+
+    @Override
+    public String toString() {
+        return String.format("[ZMessage %s]", mId);
+    }
+
+    public String dump() {
+        return ToZJSONObject.toString(this);
+    }
+
+	public String getSubject() {
+        return mSubject;
+    }
+
+	public String getConversationId() {
+        return mConversationId;
+    }
+
+	public List<ZEmailAddress> getEmailAddresses() {
+        return mAddresses;
+    }
+
+    public String getFolderId() {
+        return mFolderId;
+    }
+
+    @Override
+    public int getFolderIdInMailbox() throws ServiceException {
+        return getIdInMailbox(getFolderId());
+    }
+
+	public ZMimePart getMimeStructure() {
+        return mMimeStructure;
+    }
+
+    public long getReceivedDate() {
+        return mReceivedDate;
+    }
+
+	/** content of the message, if raw is specified. if message too big or not ASCII, a content servlet URL is returned */
+    public String getContent() {
+        return mContent;
+    }
+
+	public static class ZMimePart implements ToZJSONObject {
+        private final String mPartName;
+        private final String mName;
+        private final String mContentType;
+        private final String mContentDisposition;
+        private final String mFileName;
+        private final String mContentId;
+        private final String mContentLocation;
+        private final String mContentDescription;
+        private final String mContent;
+        private final boolean mIsBody;
+        private final List<ZMimePart> mChildren;
+        private final long mSize;
+        private final ZMimePart mParent;
+        private final boolean mTruncated;
+
+        public ZMimePart(ZMimePart parent, Element e) throws ServiceException {
+            mParent = parent;
+            mPartName = e.getAttribute(MailConstants.A_PART);
+            mName = e.getAttribute(MailConstants.A_NAME, null);
+            mContentType = e.getAttribute(MailConstants.A_CONTENT_TYPE, null);
+            mContentDisposition = e.getAttribute(MailConstants.A_CONTENT_DISPOSITION, null);
+            mFileName = e.getAttribute(MailConstants.A_CONTENT_FILENAME, null);
+            mContentId = e.getAttribute(MailConstants.A_CONTENT_ID, null);
+            mContentDescription = e.getAttribute(MailConstants.A_CONTENT_DESCRIPTION, null);
+            mContentLocation = e.getAttribute(MailConstants.A_CONTENT_LOCATION, null);
+            mIsBody = e.getAttributeBool(MailConstants.A_BODY, false);
+            mSize = e.getAttributeLong(MailConstants.A_SIZE, 0);
+            mContent = e.getAttribute(MailConstants.E_CONTENT, null);
+            mChildren = new ArrayList<>();
+            for (Element mpEl: e.listElements(MailConstants.E_MIMEPART)) {
+                mChildren.add(new ZMimePart(this, mpEl));
+            }
+            mTruncated = e.getAttributeBool(MailConstants.A_TRUNCATED_CONTENT, false);
+        }
+
+      @Override
+        public ObjectNode toObjectNode() {
+            ObjectNode zjo = JsonNodeFactory.instance.objectNode();
+            if (mPartName != null) zjo.put("partName", mPartName);
+            if (mContent != null) zjo.put("content", mContent);
+            if (mContentType != null) zjo.put("contentType", mContentType);
+            if (mContentDisposition != null) zjo.put("contentDisposition", mContentDisposition);
+            if (mContentId != null) zjo.put("contentId", mContentId);
+            if (mContentLocation != null) zjo.put("contentLocation", mContentLocation);
+            if (mContentDescription != null) zjo.put("contentDescription", mContentDescription);
+            zjo.put("isBody", mIsBody);
+            zjo.put("size", mSize);
+            if (mName != null) zjo.put("name", mName);
+            if (mFileName != null) zjo.put("fileName", mFileName);
+            ZObjectNode.put(zjo, "children", mChildren);
+            return zjo;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("[ZMimePart %s]", mPartName);
+        }
+
+		/** "" means top-level part, 1 first part, 1.1 first part of a multipart inside of 1. */
+        public String getPartName() {
+            return mPartName;
+        }
+
+        /** name attribute from the Content-Type param list */
+        public String getName() {
+            return mName;
+        }
+
+		/** filename attribute from the Content-Disposition param list */
+        public String getFileName() {
+            return mFileName;
+        }
+
+		/** content of the part, if requested */
+        public String getContent() {
+            return mContent;
+        }
+
+        /** set to 1, if this part is considered to be the "body" of the message for display purposes */
+        public boolean isBody() {
+            return mIsBody;
+        }
+
+        /** get child parts */
+        public List<ZMimePart> getChildren() {
+            return mChildren;
+        }
+
+	}
+
+    public boolean hasAttachment() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.ATTACHED.getFlagChar()) != -1;
+    }
+
+    public boolean isDeleted() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.DELETED.getFlagChar()) != -1;
+    }
+
+    public boolean isDraft() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.DRAFT.getFlagChar()) != -1;
+    }
+
+    public boolean isFlagged() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.FLAGGED.getFlagChar()) != -1;
+    }
+
+    public boolean isForwarded() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.FORWARDED.getFlagChar()) != -1;
+    }
+
+    public boolean isNotificationSent() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.NOTIFIED.getFlagChar()) != -1;
+    }
+
+    public boolean isRepliedTo() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.REPLIED.getFlagChar()) != -1;
+    }
+
+    public boolean isSentByMe() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.FROM_ME.getFlagChar()) != -1;
+    }
+
+    public boolean isUnread() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.UNREAD.getFlagChar()) != -1;
+    }
+
+    public boolean isHighPriority() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.HIGH_PRIORITY.getFlagChar()) != -1;
+    }
+
+    public boolean isLowPriority() {
+        return hasFlags() && mFlags.indexOf(ZMessage.Flag.LOW_PRIORITY.getFlagChar()) != -1;
+    }
+
+  @Override
+    public long getDate() {
+        return this.getReceivedDate();
+    }
+
+    /** This should return the same data as MailItem.getContentStream() */
+    @Override
+    public InputStream getContentStream() throws ServiceException {
+        /* Initially thought that if mContent was not null (only true in "raw" mode) we could use that as the basis
+         * of the result but it appears that line ending information is lost.
+         */
+        if (mContentURL != null) {
+            ZimbraLog.mailbox.debug("ZMessage getContentStream() based on mContentURL '%s'", mContentURL);
+            URI uri = mMailbox.getTransportURI(mContentURL);
+            return mMailbox.getResource(uri);
+        }
+        return super.getContentStream();
+    }
+
+    @Override
+    public MailItemType getMailItemType() {
+        return MailItemType.MESSAGE;
+    }
+
+    /**
+     * @return the UID the item is referenced by in the IMAP server.  Returns <tt>0</tt> for items that require
+     * renumbering because of moves.
+     * The "IMAP UID" will be the same as the item ID unless the item has been moved after the mailbox owner's first
+     * IMAP session. */
+    @Override
+    public int getImapUid() {
+        if (imapUid >= 0) {
+            return imapUid;
+        }
+        ZimbraLog.mailbox.debug("ZMessage getImapUid() - regetting UID");
+        ZMessage zm = null;
+        try {
+            /* Perhaps, this ZMessage object was not created in a way which included Imap UID information (or
+             * a renumber is under way).  Using this mechanism guarantees that the Imap UID will be asked for,
+             * or if there is a cache hit, the mechanism that put the entry in the cache should have ensured
+             * Imap UID info was provided. */
+            zm = getMailbox().getMessageById(mId);
+        } catch (ServiceException e) {
+            ZimbraLog.mailbox.debug("ZMessage getImapUid() - getMessageById failed", e);
+            return 0;
+        }
+        if (null == zm) {
+            return 0;
+        }
+        imapUid = Math.max(zm.imapUid, 0);
+        return imapUid;
+    }
+}

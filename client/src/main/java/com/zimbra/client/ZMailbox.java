@@ -1,0 +1,3705 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.client;
+
+import com.google.common.base.Joiner;
+import com.zimbra.client.ZSearchParams.Cursor;
+import com.zimbra.client.event.ZCreateAppointmentEvent;
+import com.zimbra.client.event.ZCreateContactEvent;
+import com.zimbra.client.event.ZCreateConversationEvent;
+import com.zimbra.client.event.ZCreateEvent;
+import com.zimbra.client.event.ZCreateFolderEvent;
+import com.zimbra.client.event.ZCreateMessageEvent;
+import com.zimbra.client.event.ZCreateMountpointEvent;
+import com.zimbra.client.event.ZCreateSearchFolderEvent;
+import com.zimbra.client.event.ZCreateTagEvent;
+import com.zimbra.client.event.ZDeleteEvent;
+import com.zimbra.client.event.ZEventHandler;
+import com.zimbra.client.event.ZModifyAppointmentEvent;
+import com.zimbra.client.event.ZModifyContactEvent;
+import com.zimbra.client.event.ZModifyConversationEvent;
+import com.zimbra.client.event.ZModifyEvent;
+import com.zimbra.client.event.ZModifyFolderEvent;
+import com.zimbra.client.event.ZModifyMailboxEvent;
+import com.zimbra.client.event.ZModifyMessageEvent;
+import com.zimbra.client.event.ZModifyMountpointEvent;
+import com.zimbra.client.event.ZModifySearchFolderEvent;
+import com.zimbra.client.event.ZModifyTagEvent;
+import com.zimbra.client.event.ZRefreshEvent;
+import com.zimbra.common.account.Key.AccountBy;
+import com.zimbra.common.account.Key.IdentityBy;
+import com.zimbra.common.auth.ZAuthToken;
+import com.zimbra.common.httpclient.HttpClientUtil;
+import com.zimbra.common.httpclient.InputStreamRequestHttpRetryHandler;
+import com.zimbra.common.localconfig.LC;
+import com.zimbra.common.mailbox.ItemIdentifier;
+import com.zimbra.common.mailbox.MailboxStore;
+import com.zimbra.common.net.SocketFactories;
+import com.zimbra.common.service.RemoteServiceException;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.AccountConstants;
+import com.zimbra.common.soap.AdminConstants;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.Element.Disposition;
+import com.zimbra.common.soap.Element.JSONElement;
+import com.zimbra.common.soap.Element.XMLElement;
+import com.zimbra.common.soap.HeaderConstants;
+import com.zimbra.common.soap.MailConstants;
+import com.zimbra.common.soap.SoapFaultException;
+import com.zimbra.common.soap.SoapHttpTransport;
+import com.zimbra.common.soap.SoapHttpTransport.HttpDebugListener;
+import com.zimbra.common.soap.SoapProtocol;
+import com.zimbra.common.soap.SoapTransport.DebugListener;
+import com.zimbra.common.soap.SoapTransport.NotificationFormat;
+import com.zimbra.common.soap.ZimbraNamespace;
+import com.zimbra.common.util.ByteUtil;
+import com.zimbra.common.util.Constants;
+import com.zimbra.common.util.ListUtil;
+import com.zimbra.common.util.MapUtil;
+import com.zimbra.common.util.StringUtil;
+import com.zimbra.common.util.SystemUtil;
+import com.zimbra.common.util.ZimbraHttpConnectionManager;
+import com.zimbra.common.util.ZimbraLog;
+import com.zimbra.common.zclient.ZClientException;
+import com.zimbra.soap.JaxbUtil;
+import com.zimbra.soap.account.message.AuthRequest;
+import com.zimbra.soap.account.message.AuthResponse;
+import com.zimbra.soap.account.message.EndSessionRequest;
+import com.zimbra.soap.account.message.GetIdentitiesRequest;
+import com.zimbra.soap.account.message.GetIdentitiesResponse;
+import com.zimbra.soap.account.message.GetInfoRequest;
+import com.zimbra.soap.account.message.GetInfoResponse;
+import com.zimbra.soap.account.message.GetSignaturesRequest;
+import com.zimbra.soap.account.message.GetSignaturesResponse;
+import com.zimbra.soap.account.type.AuthToken;
+import com.zimbra.soap.account.type.InfoSection;
+import com.zimbra.soap.base.SpecifyContact;
+import com.zimbra.soap.mail.message.CreateContactRequest;
+import com.zimbra.soap.mail.message.GetAppointmentRequest;
+import com.zimbra.soap.mail.message.GetAppointmentResponse;
+import com.zimbra.soap.mail.message.GetFilterRulesRequest;
+import com.zimbra.soap.mail.message.GetFilterRulesResponse;
+import com.zimbra.soap.mail.message.GetFolderRequest;
+import com.zimbra.soap.mail.message.GetFolderResponse;
+import com.zimbra.soap.mail.message.GetLastItemIdInMailboxRequest;
+import com.zimbra.soap.mail.message.GetLastItemIdInMailboxResponse;
+import com.zimbra.soap.mail.message.GetOutgoingFilterRulesRequest;
+import com.zimbra.soap.mail.message.GetOutgoingFilterRulesResponse;
+import com.zimbra.soap.mail.message.ModifyContactRequest;
+import com.zimbra.soap.mail.message.ModifyFilterRulesRequest;
+import com.zimbra.soap.mail.message.ModifyOutgoingFilterRulesRequest;
+import com.zimbra.soap.mail.message.NoOpRequest;
+import com.zimbra.soap.mail.type.CalendarItemInfo;
+import com.zimbra.soap.mail.type.ContactSpec;
+import com.zimbra.soap.mail.type.Folder;
+import com.zimbra.soap.mail.type.ModifyContactSpec;
+import com.zimbra.soap.mail.type.NewContactAttr;
+import com.zimbra.soap.mail.type.NewContactGroupMember;
+import com.zimbra.soap.type.AccountSelector;
+import com.zimbra.soap.type.AccountWithModifications;
+import com.zimbra.soap.type.SearchSortBy;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.Map.Entry;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.servlet.http.HttpServletResponse;
+import org.apache.hc.client5.http.classic.HttpClient;
+import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.client5.http.cookie.StandardCookieSpec;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.classic.methods.HttpPost;
+import org.apache.hc.client5.http.cookie.BasicCookieStore;
+import org.apache.hc.client5.http.entity.mime.MultipartEntityBuilder;
+import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
+import org.dom4j.QName;
+
+public class ZMailbox implements MailboxStore {
+  public static final int MAX_NUM_CACHED_SEARCH_PAGERS = 5;
+  public static final int MAX_NUM_CACHED_SEARCH_CONV_PAGERS = 5;
+  public static final int MAX_NUM_CACHED_MESSAGES = LC.zmailbox_message_cachesize.intValue();
+  public static final int MAX_NUM_CACHED_CONTACTS = 25;
+  private static final int ADMIN_PORT = LC.zimbra_admin_service_port.intValue();
+
+  public static final String PATH_SEPARATOR = "/";
+
+  public static final char PATH_SEPARATOR_CHAR = '/';
+
+  /* Generally set "accountId" explicitly when using another user's auth token, as don't have GetAccountInfo
+   * capability which is what is normally used to get the account ID.  Note that not always set.
+   */
+  private String accountId = null;
+  /* As above, generally set "name" explicitly when using another user's auth token */
+  private String name = null;
+  private String authName = null;
+  private static final Pattern sAttachmentId = Pattern.compile("\\d+,'.*','(.*)'");
+
+  public static final String CONTACT_IMPORT_TYPE_CSV = "csv";
+
+  private static final Set<InfoSection> NOT_ZIMLETS =
+      Collections.unmodifiableSet(EnumSet.complementOf(EnumSet.of(InfoSection.zimlets)));
+
+  private ZAuthToken mAuthToken;
+  private String mCsrfToken;
+  private SoapHttpTransport mTransport;
+  private SessionPreference mNotifyPreference;
+  Map<String, ZTag> mNameToTag;
+  ItemCache mItemCache;
+  private ZGetInfoResult mGetInfoResult;
+  ZFolder mUserRoot;
+  private ZSearchPagerCache mSearchPagerCache;
+  private ZSearchPagerCache mSearchConvPagerCache;
+  private ZApptSummaryCache mApptSummaryCache;
+  private Map<String, CachedMessage> mMessageCache;
+  private Map<String, ZContact> mContactCache;
+  private ZFilterRules incomingRules;
+  private ZFilterRules outgoingRules;
+  private ZAuthResult mAuthResult;
+  private long mSize;
+  private boolean alwaysRefreshFolders;
+  private final ZMailboxLock lock;
+  private final LastChange lastChange = new LastChange();
+  private NotificationFormat mNotificationFormat = NotificationFormat.DEFAULT;
+  private String mCurWaitSetID = null;
+
+  private final List<ZEventHandler> mHandlers = new ArrayList<>();
+
+  static {
+    SocketFactories.registerProtocols();
+  }
+
+  public record Fetch(String name) {
+
+    public static final Fetch none = new Fetch("none");
+      public static final Fetch first = new Fetch("first");
+      public static final Fetch hits = new Fetch("hits");
+      public static final Fetch all = new Fetch("all");
+      public static final Fetch unread = new Fetch("unread");
+      public static final Fetch u1 = new Fetch("u1");
+
+  }
+
+  public static final class LastChange {
+    public int id = 0;
+    private long time = 0;
+
+    public void setId(int newLastChangeId) {
+      if ((id != newLastChangeId) || (time == 0)) {
+        time = System.currentTimeMillis();
+      }
+      id = newLastChangeId;
+    }
+
+    public int getId() {
+      return id;
+    }
+
+    public long getTime() {
+      return time;
+    }
+
+    @Override
+    public String toString() {
+			String sb = "lastChangeId=" + id + " since="
+					+ new SimpleDateFormat("HH:mm:ss.SSS").format(new Date(time));
+      return sb;
+    }
+  }
+
+  private enum SessionPreference {
+    nosession,
+    full;
+
+    static SessionPreference fromOptions(Options options) {
+      if (options == null) {
+        return full;
+      } else if (options.getNoSession()) {
+        return nosession;
+      } else {
+        return full;
+      }
+    }
+  }
+
+  public static class Options {
+    private String mAccount;
+    private AccountBy mAccountBy = AccountBy.name;
+    private String mPassword;
+    private ZAuthToken mAuthToken;
+    private String mUri;
+    private String mUserAgentName;
+    private String mUserAgentVersion;
+    private int mTimeout = -1;
+    private DebugListener mDebugListener;
+    private HttpDebugListener mHttpDebugListener;
+    private String mTargetAccount;
+    private AccountBy mTargetAccountBy = AccountBy.name;
+    private boolean mNoSession;
+    private boolean mAuthAuthToken;
+    private boolean mCsrfSupported; // Used by AuthRequest
+    private Map<String, String> mCustomHeaders;
+    private NotificationFormat notificationFormat =
+        NotificationFormat.DEFAULT;
+    private boolean alwaysRefreshFolders;
+
+    public Options() {}
+
+		// AP-TODO-7: retire
+    public Options(String authToken, String uri) {
+      mAuthToken = new ZAuthToken(null, authToken, null);
+      setUri(uri);
+    }
+
+    public Options(ZAuthToken authToken, String uri) {
+      mAuthToken = authToken;
+      setUri(uri);
+    }
+
+		public String getAccount() {
+      return mAccount;
+    }
+
+    public Options setAccount(String account) {
+      mAccount = account;
+      return this;
+    }
+
+		public Options setAccountBy(AccountBy accountBy) {
+      mAccountBy = accountBy;
+      return this;
+    }
+
+    public String getTargetAccount() {
+      return mTargetAccount;
+    }
+
+    public Options setTargetAccount(String targetAccount) {
+      mTargetAccount = targetAccount;
+      return this;
+    }
+
+    public AccountBy getTargetAccountBy() {
+      return mTargetAccountBy;
+    }
+
+    public Options setTargetAccountBy(AccountBy targetAccountBy) {
+      mTargetAccountBy = targetAccountBy;
+      return this;
+    }
+
+    public String getPassword() {
+      return mPassword;
+    }
+
+    public Options setPassword(String password) {
+      mPassword = password;
+      return this;
+    }
+
+    public ZAuthToken getAuthToken() {
+      return mAuthToken;
+    }
+
+    public Options setAuthToken(ZAuthToken authToken) {
+      mAuthToken = authToken;
+      return this;
+    }
+
+    public boolean getAlwaysRefreshFolders() {
+      return alwaysRefreshFolders;
+    }
+
+    public Options setAlwaysRefreshFolders(boolean alwaysRefresh) {
+      alwaysRefreshFolders = alwaysRefresh;
+      return this;
+    }
+
+    public NotificationFormat getNotificationFormat() {
+      return notificationFormat;
+    }
+
+    public Options setNotificationFormat(NotificationFormat notificationFormat) {
+      this.notificationFormat = notificationFormat;
+      return this;
+    }
+
+    // AP-TODO-8: retire
+    public Options setAuthToken(String authToken) {
+      mAuthToken = new ZAuthToken(null, authToken, null);
+      return this;
+    }
+
+    public String getUri() {
+      return mUri;
+    }
+
+    public Options setUri(String uri) {
+      setUri(uri, false);
+      return this;
+    }
+
+    public Options setUri(String uri, boolean isAdmin) {
+      try {
+        mUri = resolveUrl(uri, isAdmin);
+      } catch (ZClientException e) {
+        mUri = uri;
+      }
+      return this;
+    }
+
+    public String getUserAgentName() {
+      return mUserAgentName;
+    }
+
+    public String getUserAgentVersion() {
+      return mUserAgentVersion;
+    }
+
+    public Options setUserAgent(String name, String version) {
+      mUserAgentName = name;
+      mUserAgentVersion = version;
+      return this;
+    }
+
+    public int getTimeout() {
+      return mTimeout;
+    }
+
+    public Options setTimeout(int timeout) {
+      mTimeout = timeout;
+      return this;
+    }
+
+    public int getRetryCount() {
+      return -1;
+    }
+
+    public DebugListener getDebugListener() {
+      return mDebugListener;
+    }
+
+    public Options setDebugListener(DebugListener listener) {
+      mDebugListener = listener;
+      return this;
+    }
+
+    public HttpDebugListener getHttpDebugListener() {
+      return mHttpDebugListener;
+    }
+
+    public Options setHttpDebugListener(HttpDebugListener listener) {
+      mHttpDebugListener = listener;
+      return this;
+    }
+
+    public boolean getNoSession() {
+      return mNoSession;
+    }
+
+    public Options setNoSession(boolean noSession) {
+      mNoSession = noSession;
+      return this;
+    }
+
+    public boolean getAuthAuthToken() {
+      return mAuthAuthToken;
+    }
+
+    /**
+     * @param authAuthToken set to true if you want to send an AuthRequest to valid the auth token
+     */
+    public Options setAuthAuthToken(boolean authAuthToken) {
+      mAuthAuthToken = authAuthToken;
+      return this;
+    }
+
+    public boolean getCsrfSupported() {
+      return mCsrfSupported;
+    }
+
+    public Map<String, String> getCustomHeaders() {
+      if (mCustomHeaders == null) {
+        mCustomHeaders = new HashMap<>();
+      }
+      return mCustomHeaders;
+    }
+  }
+
+  static class ItemCache {
+    private final Map<String /* id */, ZItem> idMap;
+    private final Map<String /* uuid */, ZItem> uuidMap;
+    private final ZMailbox zmbx;
+    private String acctId = null;
+
+    public ItemCache(ZMailbox zmbx) {
+      this.zmbx = zmbx;
+      idMap = new HashMap<>();
+      uuidMap = new HashMap<>();
+    }
+
+    public void clear() {
+      idMap.clear();
+      uuidMap.clear();
+    }
+
+    public void put(ZItem item) {
+      putWithId(item.getId(), item);
+    }
+
+    public void putWithId(String id, ZItem item) {
+      idMap.put(key(id), item);
+      if (item.getUuid() != null) {
+        uuidMap.put(item.getUuid(), item);
+      }
+    }
+
+    public ZItem getById(String id) {
+      return idMap.get(key(id));
+    }
+
+    public ZItem getByUuid(String uuid) {
+      return uuidMap.get(uuid);
+    }
+
+    public ZItem removeById(String id) {
+      ZItem removed = idMap.remove(key(id));
+      if (removed != null && removed.getUuid() != null) {
+        uuidMap.remove(removed.getUuid());
+      }
+      return removed;
+    }
+
+    private String key(String id) {
+      if (acctId == null) {
+        /* zmbox.getAccountId() may not succeed early on for on behalf of case */
+        try {
+          acctId = zmbx.getAccountId();
+        } catch (Exception ex) {
+        }
+      }
+
+      try {
+        return ItemIdentifier.asSimplestString(id, acctId);
+      } catch (ServiceException e) {
+        // This can be raised when constructing an ItemIdentifier with a folder name; e.g., "INBOX"
+        return id;
+      }
+    }
+  }
+
+  public static ZMailbox getMailbox(Options options) throws ServiceException {
+    return new ZMailbox(options);
+  }
+
+  /** for use with changePassword */
+  private ZMailbox() {
+    lock =
+        new ZMailboxLock(
+            LC.zimbra_mailbox_lock_max_waiting_threads.intValue(),
+            LC.zimbra_mailbox_lock_timeout.intValue());
+  }
+
+  public ZMailbox(Options options) throws ServiceException {
+    this();
+    mHandlers.add(new InternalEventHandler());
+    mSearchPagerCache = new ZSearchPagerCache(MAX_NUM_CACHED_SEARCH_PAGERS, true);
+    mHandlers.add(mSearchPagerCache);
+    mSearchConvPagerCache = new ZSearchPagerCache(MAX_NUM_CACHED_SEARCH_CONV_PAGERS, false);
+    mHandlers.add(mSearchConvPagerCache);
+    mMessageCache = MapUtil.newLruMap(MAX_NUM_CACHED_MESSAGES);
+    mContactCache = MapUtil.newLruMap(MAX_NUM_CACHED_CONTACTS);
+    mApptSummaryCache = new ZApptSummaryCache();
+    mHandlers.add(mApptSummaryCache);
+    mNotificationFormat = options.getNotificationFormat();
+    mNotifyPreference = SessionPreference.fromOptions(options);
+    alwaysRefreshFolders = options.getAlwaysRefreshFolders();
+
+    initPreAuth(options);
+    if (options.getTargetAccount() != null) {
+      /* ZCS-4341 NOT initTargetAccountForTransport - that can cause problems because
+       * the server requires an auth token in context if account is specified and that isn't
+       * always the case. */
+      initTargetAccountInfo(options.getTargetAccount(), options.getTargetAccountBy());
+    }
+    if (options.getAuthToken() != null) {
+      if (options.getAuthAuthToken()) {
+        authByAuthToken(options);
+      } else {
+        initAuthToken(options.getAuthToken());
+      }
+    } else if (options.getAccount() != null) {
+      String password;
+      password = options.getPassword();
+      authByPassword(options, password);
+    }
+    if (options.getTargetAccount() != null) {
+      /* ZCS-4341 do this only AFTER finished authenticating */
+      initTargetAccountForTransport(options.getTargetAccount(), options.getTargetAccountBy());
+    }
+  }
+
+  public boolean addEventHandler(ZEventHandler handler) {
+    if (!mHandlers.contains(handler)) {
+      mHandlers.add(handler);
+      return true;
+    } else {
+      return false;
+    }
+  }
+
+  public void initAuthToken(ZAuthToken authToken) {
+    mAuthToken = authToken;
+    mTransport.setAuthToken(mAuthToken);
+  }
+
+  public void initCsrfToken(String csrfToken) {
+    mCsrfToken = csrfToken;
+    mTransport.setCsrfToken(mCsrfToken);
+  }
+
+  private void initPreAuth(Options options) {
+    mItemCache = new ItemCache(this);
+    setSoapURI(options);
+    if (options.getDebugListener() != null) {
+      mTransport.setDebugListener(options.getDebugListener());
+    } else if (options.getHttpDebugListener() != null) {
+      mTransport.setHttpDebugListener(options.getHttpDebugListener());
+    }
+  }
+
+  private void initTargetAccountInfo(String key, AccountBy by) {
+    if (AccountBy.id.equals(by)) {
+      accountId = key;
+    } else if (AccountBy.name.equals(by)) {
+      name = key;
+    }
+  }
+
+  private void initTargetAccountForTransport(String key, AccountBy by) {
+    if (AccountBy.id.equals(by)) {
+      mTransport.setTargetAcctId(key);
+    } else if (AccountBy.name.equals(by)) {
+      mTransport.setTargetAcctName(key);
+    }
+  }
+
+  public Element newRequestElement(QName name) {
+    if (mTransport.getRequestProtocol() == SoapProtocol.SoapJS) {
+      return new JSONElement(name);
+    } else {
+      return new XMLElement(name);
+    }
+  }
+
+  public ZAuthResult authByPassword(Options options, String password) throws ServiceException {
+    if (mTransport == null) {
+      throw ZClientException.CLIENT_ERROR("must call setURI before calling authenticate", null);
+    }
+
+    AccountSelector account =
+        new AccountSelector(com.zimbra.soap.type.AccountBy.name, options.getAccount());
+    AuthRequest auth = new AuthRequest(account, password);
+    auth.setPassword(password);
+    auth.setVirtualHost(null);
+    auth.setCsrfSupported(options.getCsrfSupported());
+    if (options.getAuthToken() != null) {
+      auth.setAuthToken(new AuthToken(options.getAuthToken().getValue(), false));
+    }
+
+    invokeJaxb(auth, (r) -> handleAuthResponse((AuthResponse) r, options));
+    return mAuthResult;
+  }
+
+  public ZAuthResult authByAuthToken(Options options) throws ServiceException {
+    if (mTransport == null) {
+      throw ZClientException.CLIENT_ERROR("must call setURI before calling authenticate", null);
+    }
+
+    AuthRequest req = new AuthRequest();
+    ZAuthToken zat = options.getAuthToken(); // cannot be null here
+    req.setAuthToken(new AuthToken(zat.getValue(), false));
+    req.setCsrfSupported(options.getCsrfSupported());
+
+    invokeJaxb(req, (r) -> handleAuthResponse((AuthResponse) r, options));
+    return mAuthResult;
+  }
+
+  protected void handleAuthResponse(AuthResponse authResponse, Options options) {
+    if (authResponse == null) {
+      return;
+    }
+    final ZAuthResult authResult = new ZAuthResult(authResponse);
+    authResult.setSessionId(mTransport.getSessionId());
+    mAuthResult = authResult;
+    initCsrfToken(mAuthResult.getCsrfToken());
+    initAuthToken(mAuthResult.getAuthToken());
+  }
+
+  public ZAuthToken getAuthToken() {
+    return mAuthToken;
+  }
+
+  /**
+   * @param uri URI of server we want to talk to
+   * @param timeout timeout for HTTP connection or 0 for no timeout
+   * @param retryCount max number of times to retry the call on connection failure
+   */
+  private void setSoapURI(Options options) {
+    if (mTransport != null) {
+      mTransport.shutdown();
+    }
+    mTransport = new SoapHttpTransport(options.getUri());
+    if (options.getUserAgentName() == null) {
+      mTransport.setUserAgent("zclient", SystemUtil.getProductVersion());
+    } else {
+      mTransport.setUserAgent(options.getUserAgentName(), options.getUserAgentVersion());
+    }
+    mTransport.setMaxNotifySeq(0);
+    if (options.getTimeout() > -1) {
+      mTransport.setTimeout(options.getTimeout());
+    }
+    if (options.getRetryCount() != -1) {
+      mTransport.setRetryCount(options.getRetryCount());
+    }
+    if (mAuthToken != null) {
+      mTransport.setAuthToken(mAuthToken);
+    }
+    if (mCsrfToken != null) {
+      mTransport.setCsrfToken(mCsrfToken);
+    }
+    for (Entry<String, String> entry : options.getCustomHeaders().entrySet()) {
+      mTransport.getCustomHeaders().put(entry.getKey(), entry.getValue());
+    }
+  }
+
+  /**
+   * Allows body processing before context headers.<br>
+   * Takes special care not to make requests when handling the body to prevent handling context
+   * headers out of order.
+   *
+   * @param jaxbObject The request object
+   * @param bodyHandler A consumer to process the response body before response context is processed
+   * @return The jaxb response object
+   * @throws ServiceException If there are issues parsing or handling the request
+   */
+  @SuppressWarnings("unchecked")
+  private <T> T invokeJaxb(Object jaxbObject, Consumer<T> bodyHandler) throws ServiceException {
+    Element res =
+        invoke(
+            JaxbUtil.jaxbToElement(jaxbObject),
+            null,
+            (r) -> {
+              try {
+                bodyHandler.accept(JaxbUtil.elementToJaxb(r));
+              } catch (ServiceException e) {
+                ZimbraLog.mailbox.errorQuietly("Failed to parse jaxb object.", e);
+              }
+            });
+    return JaxbUtil.elementToJaxb(res);
+  }
+
+  /**
+   * It is sometimes useful to use JAXB for the request but get the response as an Element as a
+   * first stage in complete migration to JAXB
+   */
+  public Element invokeJaxbToElement(Object jaxbObject) throws ServiceException {
+    Element req = JaxbUtil.jaxbToElement(jaxbObject);
+    return invoke(req);
+  }
+
+  @SuppressWarnings("unchecked")
+  public <T> T invokeJaxb(Object jaxbObject) throws ServiceException {
+    Element res = invokeJaxbToElement(jaxbObject);
+    return JaxbUtil.elementToJaxb(res);
+  }
+
+  @SuppressWarnings("unchecked")
+  public <T> T invokeJaxbOnTargetAccount(Object jaxbObject, String requestedAccountId)
+      throws ServiceException {
+    Element req = JaxbUtil.jaxbToElement(jaxbObject);
+    Element res = invoke(req, requestedAccountId);
+    return JaxbUtil.elementToJaxb(res);
+  }
+
+  public Element invoke(Element request) throws ServiceException {
+    return invoke(request, null);
+  }
+
+  public boolean isUsingSession() {
+    return (mNotifyPreference != SessionPreference.nosession);
+  }
+
+  public Element invoke(Element request, String requestedAccountId) throws ServiceException {
+    return invoke(request, requestedAccountId, null);
+  }
+
+  private Element invoke(Element request, String requestedAccountId, Consumer<Element> bodyHandler)
+      throws ServiceException {
+    lock();
+    try {
+      try {
+        boolean nosession = mNotifyPreference == SessionPreference.nosession;
+        // correlation id for unwrapping response if necessary
+        final String uuid = UUID.randomUUID().toString();
+        Element response = null;
+        if (nosession) {
+          response =
+              mTransport.invoke(wrapRequest(request, uuid), false, nosession, requestedAccountId);
+        } else {
+          response =
+              mTransport.invoke(
+                  wrapRequest(request, uuid),
+                  nosession,
+                  requestedAccountId,
+                  this.mNotificationFormat,
+                  this.mCurWaitSetID);
+        }
+        // unwrap the response if it was wrapped
+        Element unwrappedRes = unwrapResponse(response, request.getQName(), uuid);
+        // allow caller to handle body before proceeding to handle context (refresh, notifications,
+        // etc)
+        if (bodyHandler != null) {
+          bodyHandler.accept(unwrappedRes);
+        }
+        return unwrappedRes;
+      } catch (SoapFaultException e) {
+        throw e; // for now, later, try to map to more specific exception
+      } catch (IOException e) {
+        doConnectionAndSSLFailures(e);
+        throw ZClientException.IO_ERROR(e.getMessage(), e);
+      } catch (Exception e) {
+        doConnectionAndSSLFailures(e);
+        throw ServiceException.FAILURE(e.getMessage(), e);
+      } finally {
+        Element context = mTransport.getZimbraContext();
+        mTransport.clearZimbraContext();
+        handleResponseContext(context);
+      }
+    } finally {
+      unlock();
+    }
+  }
+
+  private Element wrapRequest(Element req, String uuid) throws ServiceException {
+    // business as usual if accountId is present, getInfo has already been retrieved, or this is
+    // getInfo
+    if (accountId != null
+        || mGetInfoResult != null
+        || AccountConstants.GET_INFO_REQUEST.equals(req.getQName())) {
+      return req;
+    }
+    // batch for the account info after the outgoing request.
+    // this works even if the first request is an auth request
+    ZimbraLog.mailbox.debug("Adding info request to: %s.", req.getName());
+    // make sure we have a batch request or create one and add the original
+    Element batchRequest = req;
+    if (!ZimbraNamespace.E_BATCH_REQUEST.equals(req.getQName())) {
+      batchRequest = newRequestElement(ZimbraNamespace.E_BATCH_REQUEST);
+      batchRequest.addNonUniqueElement(req);
+    }
+    // create and add the info request with a correlator if not already present
+    Element infoRequest = batchRequest.getOptionalElement(AccountConstants.GET_INFO_REQUEST);
+    if (infoRequest == null) {
+      infoRequest = JaxbUtil.jaxbToElement(new GetInfoRequest(NOT_ZIMLETS));
+      infoRequest.addAttribute(ZimbraNamespace.A_REQUEST_ID, uuid);
+      batchRequest.addNonUniqueElement(infoRequest);
+    }
+    return batchRequest;
+  }
+
+  private Element unwrapResponse(Element res, QName originalRequestName, String uuid)
+      throws ServiceException {
+    // nothing to unwrap if this isn't a batch response with child elements
+    if (res == null
+        || !ZimbraNamespace.E_BATCH_RESPONSE.equals(res.getQName())
+        || !res.hasChildren()) {
+      return res;
+    }
+    ZimbraLog.mailbox.debug("Unwrapping response: %s.", res.getName());
+    // if not already cached, cache any info response so subsequent requests don't need to fetch it
+    final Element infoElement = res.getOptionalElement(AccountConstants.GET_INFO_RESPONSE);
+    if (infoElement != null && mGetInfoResult == null) {
+      GetInfoResponse infoResponse = JaxbUtil.elementToJaxb(infoElement);
+      mGetInfoResult = new ZGetInfoResult(infoResponse);
+      accountId = mGetInfoResult.getId();
+      // remove the info response if we added it to the request in wrapRequest
+      if (uuid.equals(infoElement.getAttribute(ZimbraNamespace.A_REQUEST_ID, ""))) {
+        infoElement.detach();
+      }
+    }
+    // if the original request was a batch request we're done
+    if (ZimbraNamespace.E_BATCH_REQUEST.equals(originalRequestName)) {
+      return res;
+    }
+    // return the first non-getinfo response (there should only be 1 child element if no errors)
+    for (Element e : res.listElements()) {
+      // always check for errors in order
+      ensureNotSoapFault(e);
+      if (!AccountConstants.GET_INFO_RESPONSE.equals(e.getQName())) {
+        return e;
+      }
+    }
+    // we shouldn't get here as long as this method is only used to unwrap responses from requests
+    // created
+    // by wrapRequest. if we do get here, check wrapRequest's elements and where it is being used.
+    // wrapRequest should only be wrapping things if accountId and mGetInfoResult are null
+    ZimbraLog.mailbox.error("Batch response was missing the primary request.");
+    throw ServiceException.FAILURE("Batch response was missing the primary request.", null);
+  }
+
+  private void ensureNotSoapFault(Element e) throws ServiceException {
+    final SoapProtocol proto = mTransport.getRequestProtocol();
+    if (e != null && proto.isFault(e)) {
+      // make sure the target account id is properly set
+      if (mTransport.getTargetAcctId() != null) {
+        proto.updateArgumentsForRemoteFault(e, mTransport.getTargetAcctId());
+      }
+      throw proto.soapFault(e);
+    }
+  }
+
+  private void doConnectionAndSSLFailures(Exception e) throws RemoteServiceException {
+    Throwable t = SystemUtil.getInnermostException(e);
+    RemoteServiceException.doConnectionFailures(mTransport.getURI(), t);
+    RemoteServiceException.doSSLFailures(t.getMessage(), t);
+  }
+
+  private void handleResponseContext(Element context) throws ServiceException {
+    if (context == null) {
+      return;
+    }
+    // handle refresh blocks
+    Element refresh = context.getOptionalElement(ZimbraNamespace.E_REFRESH);
+    if (refresh != null) {
+      handleRefresh(refresh);
+    }
+
+    // handle refresh blocks
+    Element change = context.getOptionalElement(HeaderConstants.E_CHANGE);
+    if (change != null) {
+      lastChange.setId(change.getAttributeInt(HeaderConstants.A_CHANGE_ID));
+    }
+
+    for (Element notify : context.listElements(ZimbraNamespace.E_NOTIFY)) {
+      mTransport.setMaxNotifySeq(
+          Math.max(
+              mTransport.getMaxNotifySeq(), notify.getAttributeLong(HeaderConstants.A_SEQNO, 0)));
+      // MUST DO IN THIS ORDER!
+      handleDeleted(notify.getOptionalElement(ZimbraNamespace.E_DELETED));
+      handleCreated(notify.getOptionalElement(ZimbraNamespace.E_CREATED));
+      handleModified(notify.getOptionalElement(ZimbraNamespace.E_MODIFIED));
+      handlePendingModifications(notify.getOptionalElement(MailConstants.E_A));
+    }
+  }
+
+  private void handleRefresh(Element refresh) throws ServiceException {
+    for (Element mbx : refresh.listElements(MailConstants.E_MAILBOX)) {
+      // FIXME: logic should be different if ZMailbox points at another user's mailbox
+      if (mbx.getAttribute(HeaderConstants.A_ACCOUNT_ID, null) == null) {
+        mSize = mbx.getAttributeLong(MailConstants.A_SIZE);
+      }
+    }
+
+    Element tags = refresh.getOptionalElement(ZimbraNamespace.E_TAGS);
+    List<ZTag> tagList = new ArrayList<>();
+    if (tags != null) {
+      for (Element t : tags.listElements(MailConstants.E_TAG)) {
+        ZTag tag = new ZTag(t);
+        tagList.add(tag);
+      }
+    }
+    Element folderEl = refresh.getOptionalElement(MailConstants.E_FOLDER);
+    ZFolder userRoot = new ZFolder(folderEl, null, this);
+    ZRefreshEvent event = new ZRefreshEvent(mSize, userRoot, tagList);
+    for (ZEventHandler handler : mHandlers) {
+      handler.handleRefresh(event, this);
+    }
+    incomingRules = null;
+    outgoingRules = null;
+  }
+
+  private void handleModified(Element modified) throws ServiceException {
+    if (modified == null) {
+      return;
+    }
+    for (Element e : modified.listElements()) {
+      ZModifyEvent event = null;
+      if (e.getName().equals(MailConstants.E_CONV)) {
+        event = new ZModifyConversationEvent(e);
+      } else if (e.getName().equals(MailConstants.E_MSG)) {
+        event = new ZModifyMessageEvent(e);
+      } else if (e.getName().equals(MailConstants.E_TAG)) {
+        event = new ZModifyTagEvent(e);
+      } else if (e.getName().equals(MailConstants.E_CONTACT)) {
+        event = new ZModifyContactEvent(e);
+      } else if (e.getName().equals(MailConstants.E_SEARCH)) {
+        event = new ZModifySearchFolderEvent(e);
+      } else if (e.getName().equals(MailConstants.E_FOLDER)) {
+        event = new ZModifyFolderEvent(e);
+      } else if (e.getName().equals(MailConstants.E_MOUNT)) {
+        event = new ZModifyMountpointEvent(e);
+      } else if (e.getName().equals(MailConstants.E_MAILBOX)) {
+        event = new ZModifyMailboxEvent(e);
+      } else if (e.getName().equals(MailConstants.E_APPOINTMENT)) {
+        event = new ZModifyAppointmentEvent(e);
+      }
+      if (event != null) {
+        handleEvent(event);
+      }
+    }
+  }
+
+  private void handleEvent(ZModifyEvent event) throws ServiceException {
+    for (ZEventHandler handler : mHandlers) {
+      handler.handleModify(event, this);
+    }
+  }
+
+  private List<ZFolder> parentCheck(List<ZFolder> list, ZFolder f, ZFolder parent) {
+    if (parent != null) {
+      parent.addChild(f);
+    } else {
+      if (list == null) {
+        list = new ArrayList<>();
+      }
+      list.add(f);
+    }
+    return list;
+  }
+
+  private void handleCreated(Element created) throws ServiceException {
+    if (created == null) {
+      return;
+    }
+    List<ZCreateEvent> events = null;
+    List<ZFolder> parentFixup = null;
+    for (Element e : created.listElements()) {
+      ZCreateEvent event = null;
+      if (e.getName().equals(MailConstants.E_CONV)) {
+        event = new ZCreateConversationEvent(e);
+      } else if (e.getName().equals(MailConstants.E_MSG)) {
+        event = new ZCreateMessageEvent(e);
+      } else if (e.getName().equals(MailConstants.E_CONTACT)) {
+        event = new ZCreateContactEvent(e);
+      } else if (e.getName().equals(MailConstants.E_APPOINTMENT)) {
+        event = new ZCreateAppointmentEvent(e);
+      } else if (e.getName().equals(MailConstants.E_FOLDER)) {
+        String parentId = e.getAttribute(MailConstants.A_FOLDER);
+        ZFolder parent = new ZMailboxFolders(this).getFolderById(parentId);
+        ZFolder child = new ZFolder(e, parent, this);
+        addItemIdMapping(child);
+        event = new ZCreateFolderEvent(child);
+        parentFixup = parentCheck(parentFixup, child, parent);
+      } else if (e.getName().equals(MailConstants.E_MOUNT)) {
+        String parentId = e.getAttribute(MailConstants.A_FOLDER);
+        ZFolder parent = new ZMailboxFolders(this).getFolderById(parentId);
+        ZMountpoint child = new ZMountpoint(e, parent, this);
+        addItemIdMapping(child);
+        addRemoteItemIdMapping(child.getCanonicalRemoteId(), child);
+        parentFixup = parentCheck(parentFixup, child, parent);
+        event = new ZCreateMountpointEvent(child);
+      } else if (e.getName().equals(MailConstants.E_SEARCH)) {
+        String parentId = e.getAttribute(MailConstants.A_FOLDER);
+        ZFolder parent = new ZMailboxFolders(this).getFolderById(parentId);
+        ZSearchFolder child = new ZSearchFolder(e, parent, this);
+        addItemIdMapping(child);
+        event = new ZCreateSearchFolderEvent(child);
+        parentFixup = parentCheck(parentFixup, child, parent);
+      } else if (e.getName().equals(MailConstants.E_TAG)) {
+        event = new ZCreateTagEvent(new ZTag(e));
+        addTag(((ZCreateTagEvent) event).getTag());
+      }
+      if (event != null) {
+        if (events == null) {
+          events = new ArrayList<>();
+        }
+        events.add(event);
+      }
+    }
+
+    if (parentFixup != null) {
+      for (ZFolder f : parentFixup) {
+        ZFolder parent = new ZMailboxFolders(this).getFolderById(f.getParentId());
+        if (parent != null) {
+          parent.addChild(f);
+          f.setParent(parent);
+        }
+      }
+    }
+
+    if (events != null) {
+      for (ZCreateEvent event : events) {
+        for (ZEventHandler handler : mHandlers) {
+          handler.handleCreate(event, this);
+        }
+      }
+    }
+  }
+
+  private void handlePendingModifications(Element pendingMods) throws ZClientException {
+    if (pendingMods == null) {
+      return;
+    }
+    try {
+      AccountWithModifications accountMods =
+          JaxbUtil.elementToJaxb(pendingMods, AccountWithModifications.class);
+      for (ZEventHandler handler : mHandlers) {
+        handler.handlePendingModification(lastChange.getId(), accountMods);
+      }
+    } catch (ServiceException e) {
+      throw ZClientException.CLIENT_ERROR("unable to parse pending modifications", e);
+    }
+  }
+
+  private void handleDeleted(Element deleted) throws ServiceException {
+    if (deleted == null) {
+      return;
+    }
+    String ids = deleted.getAttribute(MailConstants.A_ID, null);
+    if (ids == null) {
+      return;
+    }
+    ZDeleteEvent de = new ZDeleteEvent(ids);
+    for (ZEventHandler handler : mHandlers) {
+      handler.handleDelete(de, this);
+    }
+  }
+
+  void addIdMappings(ZFolder folder) {
+    if (folder == null) {
+      return;
+    }
+    addItemIdMapping(folder);
+    if (folder instanceof ZMountpoint mp) {
+			addRemoteItemIdMapping(mp.getCanonicalRemoteId(), mp);
+    }
+    for (ZFolder child : folder.getSubFolders()) {
+      addIdMappings(child);
+    }
+  }
+
+  class InternalEventHandler extends ZEventHandler {
+    @Override
+    public synchronized void handleRefresh(ZRefreshEvent event, ZMailbox mailbox) {
+      ZFolder root = event.getUserRoot();
+      List<ZTag> tags = event.getTags();
+
+      mItemCache.clear();
+      mMessageCache.clear();
+      mContactCache.clear();
+      mTransport.setMaxNotifySeq(0);
+      mSize = event.getSize();
+      if (root != null) {
+        mUserRoot = root;
+        try {
+          // skip the cache update if invalid auth/zmailbox instance
+          mailbox.getAccountId();
+          addIdMappings(mUserRoot);
+        } catch (ServiceException e) {
+          ZimbraLog.cache.error(
+              "Unable to refresh mailbox item id mappings due to missing auth info.");
+        }
+      }
+      if (tags != null) {
+        if (mNameToTag == null) {
+          mNameToTag = new HashMap<>();
+        } else {
+          mNameToTag.clear();
+        }
+        for (ZTag tag : tags) {
+          addTag(tag);
+        }
+      }
+    }
+
+    @Override
+    public synchronized void handleCreate(ZCreateEvent event, ZMailbox mailbox) {
+      // do nothing
+    }
+
+    @Override
+    public synchronized void handleModify(ZModifyEvent event, ZMailbox mailbox)
+        throws ServiceException {
+      if (event instanceof ZModifyTagEvent tagEvent) {
+				ZTag tag = new ZMailboxTags(ZMailbox.this).getTagById(tagEvent.getId());
+        if (tag != null) {
+          String oldName = tag.getName();
+          tag.modifyNotification(tagEvent);
+          if (mNameToTag != null && !tag.getName().equalsIgnoreCase(oldName)) {
+            mNameToTag.remove(oldName);
+            mNameToTag.put(tag.getName(), tag);
+          }
+        }
+      } else if (event instanceof ZModifyFolderEvent mfe) {
+				// don't allow modify events to force refresh folders
+        // this will prevent overflow if a lot of modification events are happening
+        boolean backupAlwaysRefreshFolders = alwaysRefreshFolders;
+        try {
+          alwaysRefreshFolders = false;
+          ZFolder f = new ZMailboxFolders(ZMailbox.this).getFolderById(mfe.getId());
+          if (f != null) {
+            String newParentId = mfe.getParentId(null);
+            if (newParentId != null && !newParentId.equals(f.getParentId())) {
+              reparent(f, newParentId);
+            }
+            f.modifyNotification(event);
+          }
+        } finally {
+          alwaysRefreshFolders = backupAlwaysRefreshFolders;
+        }
+      } else if (event instanceof ZModifyMailboxEvent mme) {
+				// FIXME: logic should be different if ZMailbox points at another user's mailbox
+        if (mme.getOwner(null) == null) {
+          mSize = mme.getSize(mSize);
+        }
+      } else if (event instanceof ZModifyMessageEvent mme) {
+				CachedMessage cm = mMessageCache.get(mme.getId());
+        if (cm != null) {
+          cm.zm.modifyNotification(mme);
+        }
+      } else if (event instanceof ZModifyContactEvent mce) {
+				ZContact contact = mContactCache.get(mce.getId());
+        if (contact != null) {
+          contact.modifyNotification(mce);
+        }
+      }
+    }
+
+    @Override
+    public synchronized void handleDelete(ZDeleteEvent event, ZMailbox mailbox) {
+      for (String id : event.toList()) {
+        mMessageCache.remove(id);
+        mContactCache.remove(id);
+        ZItem item = mItemCache.getById(id);
+        if (item instanceof ZMountpoint sl) {
+					if (sl.getParent() != null) {
+            sl.getParent().removeChild(sl);
+          }
+          mItemCache.removeById(sl.getCanonicalRemoteId());
+        } else if (item instanceof ZFolder sf) {
+					if (sf.getParent() != null) {
+            sf.getParent().removeChild(sf);
+          }
+        } else if ((item instanceof ZTag) && (mNameToTag != null)) {
+          mNameToTag.remove(((ZTag) item).getName());
+        }
+        if (item != null) {
+          mItemCache.removeById(item.getId());
+        }
+      }
+    }
+  }
+
+  private void addTag(ZTag tag) {
+    if (mNameToTag != null) {
+      mNameToTag.put(tag.getName(), tag);
+    }
+    addItemIdMapping(tag);
+  }
+
+  protected void addItemIdMapping(ZItem item) {
+    mItemCache.put(item);
+  }
+
+  protected void addRemoteItemIdMapping(String remoteId, ZItem item) {
+    mItemCache.putWithId(remoteId, item);
+  }
+
+  private void reparent(ZFolder f, String newParentId) throws ServiceException {
+    ZFolder parent = f.getParent();
+    if (parent != null) {
+      parent.removeChild(f);
+    }
+    ZFolder newParent = new ZMailboxFolders(this).getFolderById(newParentId);
+    if (newParent != null) {
+      newParent.addChild(f);
+      f.setParent(newParent);
+    }
+  }
+
+  /**
+   * returns the parent folder path. First removes a trailing {@link #PATH_SEPARATOR} if one is
+   * present, then returns the value of the path preceeding the last {@link #PATH_SEPARATOR} in the
+   * path.
+   *
+   * @param path path must be absolute
+   * @throws ServiceException if an error occurs
+   * @return the parent folder path
+   */
+  public static String getParentPath(String path) throws ServiceException {
+    if (path.equals(PATH_SEPARATOR)) {
+      return PATH_SEPARATOR;
+    }
+    if (path.charAt(0) != PATH_SEPARATOR_CHAR) {
+      throw ServiceException.INVALID_REQUEST("path must be absolute: " + path, null);
+    }
+    if (path.charAt(path.length() - 1) == PATH_SEPARATOR_CHAR) {
+      path = path.substring(0, path.length() - 1);
+    }
+    int index = path.lastIndexOf(PATH_SEPARATOR_CHAR);
+    path = path.substring(0, index);
+    if (path.length() == 0) {
+      return PATH_SEPARATOR;
+    } else {
+      return path;
+    }
+  }
+
+  /**
+   * returns the base folder path. First removes a trailing {@link #PATH_SEPARATOR} if one is
+   * present, then returns the value of the path trailing the last {@link #PATH_SEPARATOR} in the
+   * path.
+   *
+   * @throws ServiceException if an error occurs
+   * @return base path
+   * @param path the path we are getting the base from
+   */
+  public static String getBasePath(String path) throws ServiceException {
+    if (path.equals(PATH_SEPARATOR)) {
+      return PATH_SEPARATOR;
+    }
+    if (path.charAt(0) != PATH_SEPARATOR_CHAR) {
+      throw ServiceException.INVALID_REQUEST("path must be absolute: " + path, null);
+    }
+    if (path.charAt(path.length() - 1) == PATH_SEPARATOR_CHAR) {
+      path = path.substring(0, path.length() - 1);
+    }
+    int index = path.lastIndexOf(PATH_SEPARATOR_CHAR);
+    return path.substring(index + 1);
+  }
+
+  /**
+   * @return current size of mailbox in bytes
+   * @throws ServiceException on error
+   */
+  @Override
+  public long getSize() throws ServiceException {
+    populateFolderCache();
+    return mSize;
+  }
+
+  /**
+   * @return account name of mailbox
+   * @throws ServiceException on error
+   */
+  public String getName() throws ServiceException {
+    if (name != null) {
+      return name;
+    }
+    return getAccountInfo(false).getName();
+  }
+
+  public ZMailbox setName(String name) {
+    this.name = name;
+    return this;
+  }
+
+  public ZMailbox setAuthName(String authName) {
+    this.authName = authName;
+    return this;
+  }
+
+  @Override
+  public String getAccountId() throws ServiceException {
+    if (accountId != null) {
+      return accountId;
+    }
+    return getAccountInfo(false).getId();
+  }
+
+  public ZMailbox setAccountId(String accountId) {
+    this.accountId = accountId;
+    return this;
+  }
+
+  public ZPrefs getPrefs() throws ServiceException {
+    return getPrefs(false);
+  }
+
+  public ZPrefs getPrefs(boolean refresh) throws ServiceException {
+    return getAccountInfo(refresh).getPrefs();
+  }
+
+  public ZFeatures getFeatures() throws ServiceException {
+    return getFeatures(false);
+  }
+
+  public ZFeatures getFeatures(boolean refresh) throws ServiceException {
+    return getAccountInfo(refresh).getFeatures();
+  }
+
+  /**
+   * @return the last ID assigned to an item successfully created in the mailbox
+   * @throws ServiceException
+   */
+  public int getLastItemIdInMailbox() throws ServiceException {
+    GetLastItemIdInMailboxRequest req = new GetLastItemIdInMailboxRequest();
+    GetLastItemIdInMailboxResponse resp = invokeJaxb(req);
+    return resp.getId();
+  }
+
+  public ZGetInfoResult getAccountInfo(boolean refresh) throws ServiceException {
+    if (mGetInfoResult == null || refresh) {
+      GetInfoRequest req = new GetInfoRequest(NOT_ZIMLETS);
+      invokeJaxb(
+          req,
+          (r) -> {
+            // set this immediately to prevent handling context headers
+            // without an accountId if the first request is getInfo
+            mGetInfoResult = new ZGetInfoResult((GetInfoResponse) r);
+          });
+    }
+    return mGetInfoResult;
+  }
+
+  public int getTimeout() {
+    return mTransport.getTimeout();
+  }
+
+  //  ------------------------
+
+  Element tagAction(String op, String id) {
+    Element req = newRequestElement(MailConstants.TAG_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, id);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    return actionEl;
+  }
+
+  ZActionResult doAction(Element actionEl) throws ServiceException {
+    Element response = invoke(actionEl.getParent());
+    return new ZActionResult(response);
+  }
+
+  // ------------------------
+
+  /**
+   * @param optFolderId return contacts only in specified folder (null for all folders)
+   * @param sync if true, return modified date on contacts
+   * @return list of contacts
+   * @throws ServiceException on error
+   * @param attrs specified attrs to return, or null for all.
+   */
+  public List<ZContact> getAllContacts(
+      String optFolderId, boolean sync, List<String> attrs)
+      throws ServiceException {
+    Element req = newRequestElement(MailConstants.GET_CONTACTS_REQUEST);
+    if (optFolderId != null) {
+      req.addAttribute(MailConstants.A_FOLDER, optFolderId);
+    }
+    if (sync) {
+      req.addAttribute(MailConstants.A_SYNC, sync);
+    }
+    req.addAttribute(MailConstants.A_WANT_IMAP_UID, true);
+
+    if (attrs != null) {
+      for (String name : attrs) {
+        req.addNonUniqueElement(MailConstants.E_ATTRIBUTE)
+            .addAttribute(MailConstants.A_ATTRIBUTE_NAME, name);
+      }
+    }
+
+    Element response = invoke(req);
+    List<ZContact> result = new ArrayList<>();
+    for (Element cn : response.listElements(MailConstants.E_CONTACT)) {
+      result.add(new ZContact(cn, this));
+    }
+    return result;
+  }
+
+  /** Specifies properties for an attachment when creating or modifying a contact. */
+  public static class ZAttachmentInfo {
+    private String mAttachmentId;
+    private String mPartName;
+    private String mItemId;
+
+    public ZAttachmentInfo setAttachmentId(String attachmentId) {
+      mAttachmentId = attachmentId;
+      return this;
+    }
+
+		public String getAttachmentId() {
+      return mAttachmentId;
+    }
+
+    public String getPartName() {
+      return mPartName;
+    }
+
+    public String getItemId() {
+      return mItemId;
+    }
+
+    @Override
+    public String toString() {
+      return String.format(
+          "%s: {attachmentId=%s, partName=%s, itemId=%s}",
+          ZAttachmentInfo.class.getSimpleName(), mAttachmentId, mPartName, mItemId);
+    }
+  }
+
+  /**
+   * Creates a new contact.
+   *
+   * @param folderId the new contact's folder id
+   * @param tags tags to set on the contact, or <tt>null</tt>
+   * @param attrs contact attributes (key/value)
+   * @return the new contact
+   * @throws ServiceException
+   */
+  public ZContact createContact(String folderId, String tags, Map<String, String> attrs)
+      throws ServiceException {
+    return createContact(folderId, tags, attrs, null, null);
+  }
+
+  /**
+   * Creates a new contact.
+   *
+   * @param folderId the new contact's folder id
+   * @param tags tags to set on the contact, or <tt>null</tt>
+   * @param attrs contact attributes (key/value)
+   * @param attachments contact attachments (key/upload id) or <tt>null</tt>
+   * @param verbose <tt>false</tt> to only initialize the <tt>id</tt> of the return
+   *     <tt>ZContact</tt> object
+   * @return the new contact
+   * @throws ServiceException
+   */
+  public ZContact createContact(
+      String folderId,
+      String tags,
+      Map<String, String> attrs,
+      Map<String, ZAttachmentInfo> attachments,
+      Map<String, String> members)
+      throws ServiceException {
+    ContactSpec contactSpec = new ContactSpec();
+    CreateContactRequest ccReq = new CreateContactRequest(contactSpec);
+    ccReq.setWantImapUid(true);
+    ccReq.setWantModifiedSequence(true);
+    if (folderId != null) {
+      contactSpec.setFolder(folderId);
+    }
+    if (tags != null) {
+      contactSpec.setTags(tags);
+    }
+    addAttrsAndAttachmentsToContact(contactSpec, attrs, attachments);
+    if (members != null) {
+      for (Entry<String, String> entry : members.entrySet()) {
+        contactSpec.addContactGroupMemberWithTypeAndValue(entry.getValue(), entry.getKey());
+      }
+    }
+    return new ZContact(invokeJaxbToElement(ccReq).getElement(MailConstants.E_CONTACT), this);
+  }
+
+  private static void addAttrsAndAttachmentsToContact(
+      SpecifyContact<? extends NewContactAttr, ? extends NewContactGroupMember> contactSpec,
+      Map<String, String> attrs,
+      Map<String, ZAttachmentInfo> attachments) {
+    if (attrs != null) {
+      for (Entry<String, String> entry : attrs.entrySet()) {
+        contactSpec.addAttrWithNameAndValue(entry.getKey(), entry.getValue().trim());
+      }
+    }
+    if (attachments != null) {
+      for (String name : attachments.keySet()) {
+        ZAttachmentInfo info = attachments.get(name);
+        NewContactAttr attach = contactSpec.addAttrWithName(name);
+        if (info.getAttachmentId() != null) {
+          attach.setAttachId(info.getAttachmentId());
+        } else if (info.getItemId() != null) {
+          attach.setId(Integer.parseInt(info.getItemId()));
+          attach.setPart(info.getPartName());
+        } else if (info.getPartName() != null) {
+          attach.setPart(info.getPartName());
+        }
+      }
+    }
+  }
+
+  /**
+   * @param id of contact
+   * @param replace if true, replace all attrs with specified attrs, otherwise merge with existing
+   * @param attrs modified attrs
+   * @return updated contact
+   * @throws ServiceException on error
+   */
+  public ZContact modifyContact(String id, boolean replace, Map<String, String> attrs)
+      throws ServiceException {
+    return modifyContact(id, replace, attrs, null, null);
+  }
+
+  /**
+   * @param id of contact
+   * @param replace if true, replace all attrs with specified attrs, otherwise merge with existing
+   * @param attrs modified attrs, or <tt>null</tt>
+   * @param attachments modified attachments , or <tt>null</tt>
+   * @param members members of a contact group
+   * @return updated contact
+   * @throws ServiceException on error
+   */
+  public ZContact modifyContact(
+      String id,
+      boolean replace,
+      Map<String, String> attrs,
+      Map<String, ZAttachmentInfo> attachments,
+      Map<String, String> members)
+      throws ServiceException {
+    ModifyContactSpec contactSpec = ModifyContactSpec.createForId(Integer.valueOf(id));
+    ModifyContactRequest mcReq = new ModifyContactRequest(contactSpec);
+    mcReq.setWantImapUid(true);
+    mcReq.setWantModifiedSequence(true);
+    mcReq.setReplace(replace);
+    addAttrsAndAttachmentsToContact(contactSpec, attrs, attachments);
+    if (members != null) {
+      for (Entry<String, String> entry : members.entrySet()) {
+        contactSpec.addContactGroupMemberWithTypeAndValue(entry.getValue(), entry.getKey());
+      }
+    }
+    return new ZContact(invokeJaxbToElement(mcReq).getElement(MailConstants.E_CONTACT), this);
+  }
+
+  /**
+   * Fetch contacts for a given folder or contacts ids
+   *
+   * @param folderid folder id of the contact folder
+   * @param ids comma-separated list of contact ids
+   * @param attrs limit attrs returns to given list
+   * @param sync if true, return modified date on contacts
+   * @return list of contacts
+   * @throws ServiceException on error
+   */
+  public List<ZContact> getContactsForFolder(
+      String folderid, String ids, boolean sync, List<String> attrs)
+      throws ServiceException {
+    Element req = newRequestElement(MailConstants.GET_CONTACTS_REQUEST);
+
+    if (!StringUtil.isNullOrEmpty(folderid)) {
+      req.addAttribute(MailConstants.A_FOLDER, folderid);
+    }
+    if (sync) {
+      req.addAttribute(MailConstants.A_SYNC, sync);
+    }
+    req.addAttribute(MailConstants.A_WANT_IMAP_UID, true);
+    if (!StringUtil.isNullOrEmpty(ids)) {
+      req.addAttribute(MailConstants.A_DEREF_CONTACT_GROUP_MEMBER, true);
+      req.addNonUniqueElement(MailConstants.E_CONTACT).addAttribute(MailConstants.A_ID, ids);
+    }
+    if (attrs != null) {
+      for (String name : attrs) {
+        req.addNonUniqueElement(MailConstants.E_ATTRIBUTE)
+            .addAttribute(MailConstants.A_ATTRIBUTE_NAME, name);
+      }
+    }
+    List<ZContact> result = new ArrayList<>();
+    for (Element cn : invoke(req).listElements(MailConstants.E_CONTACT)) {
+      result.add(new ZContact(cn, this));
+    }
+    return result;
+  }
+
+  public List<ZContact> getContacts(
+      String ids, boolean sync, List<String> attrs) throws ServiceException {
+    return getContactsForFolder(null, ids, sync, attrs);
+  }
+
+  public ZContact getContact(ItemIdentifier itemId) throws ServiceException {
+    try {
+      return getContact(itemId.toString());
+    } catch (SoapFaultException sfe) {
+      if (sfe.getMessage().startsWith("no such contact")) {
+        throw ZClientException.NO_SUCH_CONTACT(itemId.id, sfe);
+      }
+      throw sfe;
+    }
+  }
+
+  /**
+   * @param id single contact id to fetch
+   * @return fetched contact
+   * @throws ServiceException on error
+   */
+  public ZContact getContact(String id) throws ServiceException {
+    ZContact result = mContactCache.get(id);
+    if (result == null || result.isDirty()) {
+      Element req = newRequestElement(MailConstants.GET_CONTACTS_REQUEST);
+      req.addAttribute(MailConstants.A_SYNC, true);
+      req.addAttribute(MailConstants.A_WANT_IMAP_UID, true);
+      req.addNonUniqueElement(MailConstants.E_CONTACT).addAttribute(MailConstants.A_ID, id);
+      req.addAttribute(MailConstants.A_DEREF_CONTACT_GROUP_MEMBER, true);
+      result = new ZContact(invoke(req).getElement(MailConstants.E_CONTACT), this);
+      /* Note: that ZContact.getImapUid() relies on cache hits having Imap UID information available.
+       *       At present, this is the only put to the cache, so that should be fine. */
+      mContactCache.put(id, result);
+    }
+    return result;
+  }
+
+  public List<ZAutoCompleteMatch> autoComplete(String query, int limit) throws ServiceException {
+    Element req = newRequestElement(MailConstants.AUTO_COMPLETE_REQUEST);
+    req.addAttribute(MailConstants.A_LIMIT, limit);
+    req.addAttribute(MailConstants.A_INCLUDE_GAL, getFeatures().getGalAutoComplete());
+    req.addUniqueElement(MailConstants.E_NAME).setText(query);
+    Element response = invoke(req);
+    List<ZAutoCompleteMatch> matches = new ArrayList<>();
+    for (Element match : response.listElements(MailConstants.E_MATCH)) {
+      matches.add(new ZAutoCompleteMatch(match, this));
+    }
+    return matches;
+  }
+
+  private Element contactAction(String op, String id) {
+    Element req = newRequestElement(MailConstants.CONTACT_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, id);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    return actionEl;
+  }
+
+  public ZActionResult moveContact(String ids, String destFolderId) throws ServiceException {
+    return doAction(contactAction("move", ids).addAttribute(MailConstants.A_FOLDER, destFolderId));
+  }
+
+  public ZActionResult deleteContact(String ids) throws ServiceException {
+    return doAction(contactAction("delete", ids));
+  }
+
+  public ZActionResult flagContact(String ids, boolean flag) throws ServiceException {
+    return doAction(contactAction(flag ? "flag" : "!flag", ids));
+  }
+
+  public ZActionResult tagContact(String ids, String tagId, boolean tag) throws ServiceException {
+    return doAction(
+        contactAction(tag ? "tag" : "!tag", ids).addAttribute(MailConstants.A_TAG, tagId));
+  }
+
+  /**
+   * @param id conversation id
+   * @param fetch Whether or not fetch none/first/all messages in conv.
+   * @return conversation
+   * @throws ServiceException on error
+   */
+  public ZConversation getConversation(String id, Fetch fetch) throws ServiceException {
+    Element req = newRequestElement(MailConstants.GET_CONV_REQUEST);
+    Element convEl = req.addUniqueElement(MailConstants.E_CONV);
+    convEl.addAttribute(MailConstants.A_ID, id);
+    if (fetch != null && fetch != Fetch.none && fetch != Fetch.hits) {
+      // use "1" for "first" for backward compat until DF is updated
+      convEl.addAttribute(MailConstants.A_FETCH, fetch == Fetch.first ? "1" : fetch.name());
+    }
+    return new ZConversation(invoke(req).getElement(MailConstants.E_CONV), this);
+  }
+
+  private Element convAction(String op, String id, String constraints) {
+    Element req = newRequestElement(MailConstants.CONV_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, id);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    if (constraints != null) {
+      actionEl.addAttribute(MailConstants.A_TARGET_CONSTRAINT, constraints);
+    }
+    return actionEl;
+  }
+
+  /**
+   * hard delete conversation(s).
+   *
+   * @param ids list of conversation ids to act on
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult deleteConversation(String ids, String targetConstraints)
+      throws ServiceException {
+    return doAction(convAction("delete", ids, targetConstraints));
+  }
+
+  /**
+   * mark conversation as read/unread
+   *
+   * @param ids list of conversation ids to act on
+   * @param read mark read (TRUE) or unread (FALSE)
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult markConversationRead(String ids, boolean read, String targetConstraints)
+      throws ServiceException {
+    return doAction(convAction(read ? "read" : "!read", ids, targetConstraints));
+  }
+
+  /**
+   * flag/unflag conversations
+   *
+   * @param ids list of conversation ids to act on
+   * @param flag flag (TRUE) or unflag (FALSE)
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult flagConversation(String ids, boolean flag, String targetConstraints)
+      throws ServiceException {
+    return doAction(convAction(flag ? "flag" : "!flag", ids, targetConstraints));
+  }
+
+  /**
+   * tag/untag conversations
+   *
+   * @param ids list of conversation ids to act on
+   * @param tagId id of tag to tag/untag with
+   * @param tag tag (TRUE) or untag (FALSE)
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult tagConversation(
+      String ids, String tagId, boolean tag, String targetConstraints) throws ServiceException {
+    return doAction(
+        convAction(tag ? "tag" : "!tag", ids, targetConstraints)
+            .addAttribute(MailConstants.A_TAG, tagId));
+  }
+
+  /**
+   * move conversations
+   *
+   * @param ids list of conversation ids to act on
+   * @param destFolderId id of destination folder
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult moveConversation(String ids, String destFolderId, String targetConstraints)
+      throws ServiceException {
+    return doAction(
+        convAction("move", ids, targetConstraints)
+            .addAttribute(MailConstants.A_FOLDER, destFolderId));
+  }
+
+  /**
+   * spam/unspam a single conversation
+   *
+   * @param id conversation id to act on
+   * @param spam spam (TRUE) or not spam (FALSE)
+   * @param destFolderId optional id of destination folder, only used with "not spam".
+   * @param targetConstraints list of characters comprised of TC_INCLUDE_* strings. Constrains the
+   *     set of affected items in a conversation. A leading '-' means to negate the constraint(s).
+   *     Use null for no constraints.
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult markConversationSpam(
+      String id, boolean spam, String destFolderId, String targetConstraints)
+      throws ServiceException {
+    Element actionEl = convAction(spam ? "spam" : "!spam", id, targetConstraints);
+    if (destFolderId != null && destFolderId.length() > 0) {
+      actionEl.addAttribute(MailConstants.A_FOLDER, destFolderId);
+    }
+    return doAction(actionEl);
+  }
+
+  private Element messageAction(String op, String id) {
+    Element req = newRequestElement(MailConstants.MSG_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, id);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    return actionEl;
+  }
+
+  // ------------------------
+
+  Element itemAction(String op, String id, String constraints) {
+    Element req = newRequestElement(MailConstants.ITEM_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, id);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    if (constraints != null) {
+      actionEl.addAttribute(MailConstants.A_TARGET_CONSTRAINT, constraints);
+    }
+    return actionEl;
+  }
+
+  /* ------------------------------------------------- */
+
+  /**
+   * Uploads a byte array to <tt>FileUploadServlet</tt>.
+   *
+   * @return the attachment id
+   */
+  public String uploadAttachment(String name, byte[] content, String contentType)
+      throws ServiceException {
+
+    MultipartEntityBuilder builder = MultipartEntityBuilder.create();
+    builder.addBinaryBody("upfile", content, ContentType.create(contentType), name);
+    return uploadAttachments(builder);
+  }
+
+  /**
+   * Uploads HTTP post parts to <tt>FileUploadServlet</tt>.
+   *
+   * @return the attachment id
+   */
+  public String uploadAttachments(MultipartEntityBuilder builder)
+      throws ServiceException {
+    String aid = null;
+
+    URI uri = getUploadURI();
+    // make the post
+    HttpPost post = new HttpPost(uri.toString());
+
+    HttpClientBuilder clientBuilder = getHttpClientBuilder(uri);
+    HttpClient client = clientBuilder.build();
+    int statusCode;
+    try {
+      if (mCsrfToken != null) {
+        post.addHeader(Constants.CSRF_TOKEN, mCsrfToken);
+      }
+      HttpEntity entity = builder.build();
+      post.setEntity(entity);
+      ClassicHttpResponse response = HttpClientUtil.executeMethod(client, post);
+      statusCode = response.getCode();
+
+      // parse the response
+      if (statusCode == HttpServletResponse.SC_OK) {
+        String content = HttpClientUtil.entityToString(response.getEntity());
+        aid = getAttachmentId(content);
+      } else if (statusCode == HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE) {
+        throw ZClientException.UPLOAD_SIZE_LIMIT_EXCEEDED("upload size limit exceeded", null);
+      } else {
+        throw ZClientException.UPLOAD_FAILED("Attachment post failed, status=" + statusCode, null);
+      }
+    } catch (IOException e) {
+      throw ZClientException.IO_ERROR(e.getMessage(), e);
+    } finally {
+      post.reset();
+    }
+    return aid;
+  }
+
+  public String uploadContentAsStream(
+      String name, InputStream in, String contentType, long contentLength)
+      throws ServiceException {
+    return uploadContentAsStream(name, in, contentType, false);
+  }
+
+  public String uploadContentAsStream(
+      String name,
+      InputStream in,
+      String contentType,
+      boolean limitByFileUploadMaxSize)
+      throws ServiceException {
+    String aid = null;
+    if (name != null) {
+      contentType += "; name=" + name;
+    }
+
+    URI uri = getUploadURI(limitByFileUploadMaxSize);
+    // make the post
+    HttpPost post = new HttpPost(uri.toString());
+    HttpClientBuilder clientBuilder = getHttpClientBuilder(uri);
+    clientBuilder.setRetryStrategy(new InputStreamRequestHttpRetryHandler());
+    HttpClient client = clientBuilder.build();
+    int statusCode;
+    try {
+      MultipartEntityBuilder builder = MultipartEntityBuilder.create();
+      builder.addBinaryBody("upfile", in, ContentType.DEFAULT_BINARY, name);
+      HttpEntity httpEntity = builder.build();
+      post.setEntity(httpEntity);
+
+      if (mCsrfToken != null) {
+        post.addHeader(Constants.CSRF_TOKEN, mCsrfToken);
+      }
+
+      ClassicHttpResponse response = HttpClientUtil.executeMethod(client, post);
+      statusCode = response.getCode();
+
+      // parse the response
+      if (statusCode == HttpServletResponse.SC_OK) {
+        String content = HttpClientUtil.entityToString(response.getEntity());
+        aid = getAttachmentId(content);
+      } else if (statusCode == HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE) {
+        throw ZClientException.UPLOAD_SIZE_LIMIT_EXCEEDED("upload size limit exceeded", null);
+      } else {
+        throw ZClientException.UPLOAD_FAILED("Attachment post failed, status=" + statusCode, null);
+      }
+    } catch (IOException e) {
+      throw ZClientException.IO_ERROR(e.getMessage(), e);
+    } finally {
+      post.reset();
+    }
+    return aid;
+  }
+
+  public URI getUploadURI() throws ServiceException {
+    return getUploadURI(false);
+  }
+
+  private URI getUploadURI(boolean limitByFileUploadMaxSize) throws ServiceException {
+    try {
+      URI uri = new URI(mTransport.getURI());
+      return uri.resolve("/service/upload?fmt=raw" + (limitByFileUploadMaxSize ? "&lbfums" : ""));
+    } catch (URISyntaxException e) {
+      throw ZClientException.CLIENT_ERROR("unable to parse URI: " + mTransport.getURI(), e);
+    }
+  }
+
+  public static String getAttachmentId(String result) throws ZClientException {
+    if (result.startsWith(HttpServletResponse.SC_OK + "")) {
+      Matcher m = sAttachmentId.matcher(result);
+      return m.find() ? m.group(1) : null;
+    } else if (result.startsWith(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE + "")) {
+      throw ZClientException.UPLOAD_SIZE_LIMIT_EXCEEDED("upload size limit exceeded", null);
+    }
+    throw ZClientException.UPLOAD_FAILED("upload failed, response: " + result, null);
+  }
+
+  public HttpClientBuilder getHttpClientBuilder(URI uri) {
+    boolean isAdmin = uri.getPort() == LC.zimbra_admin_service_port.intValue();
+    BasicCookieStore initialState =
+        HttpClientUtil.newHttpState(getAuthToken(), uri.getHost(), isAdmin);
+    HttpClientBuilder clientBuilder =
+        ZimbraHttpConnectionManager.getInternalHttpConnMgr().newHttpClient();
+    clientBuilder.setDefaultCookieStore(initialState);
+
+    RequestConfig reqConfig =
+        RequestConfig.copy(
+                ZimbraHttpConnectionManager.getInternalHttpConnMgr()
+                    .getZimbraConnMgrParams()
+                    .getReqConfig())
+            .setCookieSpec(StandardCookieSpec.RELAXED)
+            .build();
+
+    clientBuilder.setDefaultRequestConfig(reqConfig);
+    return clientBuilder;
+  }
+
+  /**
+   * @param folderId (required) folderId of folder to add message to
+   * @param flags non-comma-separated list of flags, e.g. "sf" for "sent by me and flagged", or
+   *     <tt>null</tt>
+   * @param tags coma-spearated list of tags, or null for no tags, or <tt>null</tt>
+   * @param receivedDate time the message was originally received, in MILLISECONDS since the epoch,
+   *     or <tt>0</tt> for the current time
+   * @param content message content
+   * @param noICal if TRUE, then don't process iCal attachments.
+   * @return ID of newly created message
+   * @throws ServiceException on error
+   */
+  public String addMessage(
+      String folderId, String flags, String tags, long receivedDate, String content, boolean noICal)
+      throws ServiceException {
+    return addMessage(folderId, flags, tags, receivedDate, content, noICal, false);
+  }
+
+  /**
+   * @param folderId (required) folderId of folder to add message to
+   * @param flags non-comma-separated list of flags, e.g. "sf" for "sent by me and flagged", or
+   *     <tt>null</tt>
+   * @param tags coma-spearated list of tags, or null for no tags, or <tt>null</tt>
+   * @param receivedDate time the message was originally received, in MILLISECONDS since the epoch,
+   *     or <tt>0</tt> for the current time
+   * @param content message content
+   * @param noICal if TRUE, then don't process iCal attachments.
+   * @param filterSent if TRUE, then do outgoing message filtering
+   * @return ID of newly created message
+   * @throws ServiceException on error
+   */
+  public String addMessage(
+      String folderId,
+      String flags,
+      String tags,
+      long receivedDate,
+      String content,
+      boolean noICal,
+      boolean filterSent)
+      throws ServiceException {
+    Element req = newRequestElement(MailConstants.ADD_MSG_REQUEST);
+    if (filterSent) {
+      req.addAttribute(MailConstants.A_FILTER_SENT, filterSent);
+    }
+    Element m = req.addUniqueElement(MailConstants.E_MSG);
+    m.addAttribute(MailConstants.A_FOLDER, folderId);
+    if (flags != null && flags.length() > 0) {
+      m.addAttribute(MailConstants.A_FLAGS, flags);
+    }
+    if (tags != null && tags.length() > 0) {
+      m.addAttribute(MailConstants.A_TAGS, tags);
+    }
+    if (receivedDate != 0) {
+      m.addAttribute(MailConstants.A_DATE, receivedDate);
+    }
+    m.addAttribute(MailConstants.A_NO_ICAL, noICal);
+    m.addNonUniqueElement(MailConstants.E_CONTENT).setText(content);
+    return invoke(req).getElement(MailConstants.E_MSG).getAttribute(MailConstants.A_ID);
+  }
+
+  /**
+   * @param folderId (required) folderId of folder to add message to
+   * @param flags non-comma-separated list of flags, e.g. "sf" for "sent by me and flagged", or
+   *     <tt>null</tt>
+   * @param tags comma-spearated list of tags, or null for no tags, or <tt>null</tt>
+   * @param receivedDate time the message was originally received, in MILLISECONDS since the epoch,
+   *     or <tt>0</tt> for the current time
+   * @param content message content
+   * @param noICal if TRUE, then don't process iCal attachments.
+   * @return ID of newly created message
+   * @throws ServiceException on error
+   */
+  public String addMessage(
+      String folderId, String flags, String tags, long receivedDate, byte[] content, boolean noICal)
+      throws ServiceException {
+    return addMessage(
+        folderId,
+        flags,
+        tags,
+        receivedDate,
+        new ByteArrayInputStream(content),
+        content.length,
+        noICal);
+  }
+
+  /**
+   * @param folderId (required) folderId of folder to add message to
+   * @param flags non-comma-separated list of flags, e.g. "sf" for "sent by me and flagged", or
+   *     <tt>null</tt>
+   * @param tags comma-spearated list of tags, or null for no tags, or <tt>null</tt>
+   * @param receivedDate time the message was originally received, in MILLISECONDS since the epoch,
+   *     or <tt>0</tt> for the current time
+   * @param in content stream
+   * @param contentLength number of bytes in the content stream
+   * @param noICal if TRUE, then don't process iCal attachments.
+   * @return ID of newly created message
+   * @throws ServiceException on error
+   */
+  public String addMessage(
+      String folderId,
+      String flags,
+      String tags,
+      long receivedDate,
+      InputStream in,
+      long contentLength,
+      boolean noICal)
+      throws ServiceException {
+    return addMessage(
+        folderId, flags, TagSpecifier.tagById(tags), receivedDate, in, contentLength, noICal);
+  }
+
+  /**
+   * @param folderId (required) folderId of folder to add message to
+   * @param flags non-comma-separated list of flags, e.g. "sf" for "sent by me and flagged", or
+   *     <tt>null</tt>
+   * @param tags TagSpecifier instance, or <tt>null</tt>
+   * @param receivedDate time the message was originally received, in MILLISECONDS since the epoch,
+   *     or <tt>0</tt> for the current time
+   * @param in content stream
+   * @param contentLength number of bytes in the content stream
+   * @param noICal if TRUE, then don't process iCal attachments.
+   * @return ID of newly created message
+   * @throws ServiceException on error
+   */
+  public String addMessage(
+      String folderId,
+      String flags,
+      TagSpecifier tags,
+      long receivedDate,
+      InputStream in,
+      long contentLength,
+      boolean noICal)
+      throws ServiceException {
+    // first, upload the content via the FileUploadServlet
+    String aid = uploadContentAsStream("message", in, "message/rfc822", contentLength);
+
+    // now, use the returned upload ID to do the message send
+    Element req = newRequestElement(MailConstants.ADD_MSG_REQUEST);
+    Element m = req.addUniqueElement(MailConstants.E_MSG);
+    m.addAttribute(MailConstants.A_FOLDER, folderId);
+    if (flags != null && flags.length() > 0) {
+      m.addAttribute(MailConstants.A_FLAGS, flags);
+    }
+    if (tags != null) {
+      tags.encodeTags(m);
+    }
+    if (receivedDate > 0) {
+      m.addAttribute(MailConstants.A_DATE, receivedDate);
+    }
+    m.addAttribute(MailConstants.A_ATTACHMENT_ID, aid);
+    m.addAttribute(MailConstants.A_NO_ICAL, noICal);
+    return invoke(req).getElement(MailConstants.E_MSG).getAttribute(MailConstants.A_ID);
+  }
+
+  static class CachedMessage {
+    protected ZGetMessageParams params;
+    protected ZMessage zm;
+  }
+
+  public ZMessage getMessage(ZGetMessageParams params) throws ServiceException {
+    lock();
+    try {
+      CachedMessage cm = mMessageCache.get(params.getId());
+      if (cm == null || !cm.params.equals(params)) {
+        Element req = newRequestElement(MailConstants.GET_MSG_REQUEST);
+        Element msgEl = req.addUniqueElement(MailConstants.E_MSG);
+        msgEl.addAttribute(MailConstants.A_ID, params.getId());
+        if (params.getPart() != null) {
+          msgEl.addAttribute(MailConstants.A_PART, params.getPart());
+        }
+        msgEl.addAttribute(MailConstants.A_MARK_READ, params.isMarkRead());
+        msgEl.addAttribute(MailConstants.A_WANT_HTML, params.isWantHtml());
+        msgEl.addAttribute(MailConstants.A_NEUTER, params.isNeuterImages());
+        msgEl.addAttribute(MailConstants.A_RAW, params.isRawContent());
+        msgEl.addAttribute(MailConstants.A_WANT_IMAP_UID, true);
+        msgEl.addAttribute(MailConstants.A_WANT_MODIFIED_SEQUENCE, true);
+        Integer max = params.getMax();
+        if (max != null) {
+          msgEl.addAttribute(MailConstants.A_MAX_INLINED_LENGTH, max);
+          if (params.isRawContent() && (max == 0)) {
+            msgEl.addAttribute(MailConstants.A_USE_CONTENT_URL, true);
+          }
+        }
+        // header request bug:33054
+        String reqHdrs = params.getReqHeaders();
+        if (reqHdrs != null && reqHdrs.length() > 0) {
+          for (String hdrName : reqHdrs.split(",")) {
+            Element headerEl = msgEl.addNonUniqueElement(MailConstants.A_HEADER);
+            headerEl.addAttribute(MailConstants.A_ATTRIBUTE_NAME, hdrName);
+          }
+        }
+        ZMessage zm = new ZMessage(invoke(req).getElement(MailConstants.E_MSG), this);
+        cm = new CachedMessage();
+        cm.zm = zm;
+        cm.params = params;
+        /* Note: that ZMessage.getImapUid() relies on cache hits having Imap UID information available.
+         *       At present, this is the only put to the cache, so that should be fine. */
+        mMessageCache.put(params.getId(), cm);
+      } else {
+        if (params.isMarkRead() && cm.zm.isUnread()) {
+          markMessageRead(cm.zm.getId(), true);
+        }
+      }
+      return cm.zm;
+    } finally {
+      unlock();
+    }
+  }
+
+  public ZMessage getMessageById(String id, boolean raw, Integer max) throws ServiceException {
+    ZGetMessageParams params = new ZGetMessageParams();
+    params.setId(id);
+    params.setRawContent(raw);
+    params.setMax(max);
+    return getMessage(params);
+  }
+
+  public ZMessage getMessageById(String id) throws ServiceException {
+    return getMessageById(id, false, null);
+  }
+
+  public ZMessage getMessageById(ItemIdentifier itemId, boolean raw, Integer max)
+      throws ServiceException {
+    try {
+      return getMessageById(itemId.toString(), raw, max);
+    } catch (SoapFaultException sfe) {
+      if (sfe.getMessage().startsWith("no such message")) {
+        throw ZClientException.NO_SUCH_MSG(itemId.id, sfe);
+      }
+      throw sfe;
+    }
+  }
+
+  public ZMessage getMessageById(ItemIdentifier itemId) throws ServiceException {
+    return getMessageById(itemId, false, null);
+  }
+
+  /**
+   * hard delete message(s)
+   *
+   * @param ids ids to act on
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult deleteMessage(String ids) throws ServiceException {
+    return doAction(messageAction("delete", ids));
+  }
+
+  /**
+   * mark message(s) as read/unread
+   *
+   * @param ids ids to act on
+   * @return action result
+   * @throws ServiceException on error
+   * @param read mark read/unread
+   */
+  public ZActionResult markMessageRead(String ids, boolean read) throws ServiceException {
+    return doAction(messageAction(read ? "read" : "!read", ids));
+  }
+
+  /**
+   * mark message as spam/not spam
+   *
+   * @param spam spam (TRUE) or not spam (FALSE)
+   * @param id id of message
+   * @param destFolderId optional id of destination folder, only used with "not spam".
+   * @throws ServiceException on error
+   * @return action result
+   */
+  public ZActionResult markMessageSpam(String id, boolean spam, String destFolderId)
+      throws ServiceException {
+    Element actionEl = messageAction(spam ? "spam" : "!spam", id);
+    if (destFolderId != null && destFolderId.length() > 0) {
+      actionEl.addAttribute(MailConstants.A_FOLDER, destFolderId);
+    }
+    return doAction(actionEl);
+  }
+
+  /**
+   * flag/unflag message(s)
+   *
+   * @return action result
+   * @param ids of messages to flag
+   * @param flag flag on /off
+   * @throws ServiceException on error
+   */
+  public ZActionResult flagMessage(String ids, boolean flag) throws ServiceException {
+    return doAction(messageAction(flag ? "flag" : "!flag", ids));
+  }
+
+  /**
+   * tag/untag message(s)
+   *
+   * @param ids ids of messages to tag
+   * @param tagId tag id to tag with
+   * @param tag tag/untag
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult tagMessage(String ids, String tagId, boolean tag) throws ServiceException {
+    return doAction(
+        messageAction(tag ? "tag" : "!tag", ids).addAttribute(MailConstants.A_TAG, tagId));
+  }
+
+  /**
+   * move message(s)
+   *
+   * @param ids list of ids to move
+   * @param destFolderId destination folder id
+   * @return action result
+   * @throws ServiceException on error
+   */
+  public ZActionResult moveMessage(String ids, String destFolderId) throws ServiceException {
+    return doAction(messageAction("move", ids).addAttribute(MailConstants.A_FOLDER, destFolderId));
+  }
+
+  // ------------------------
+
+  /**
+   * return the root user folder
+   *
+   * @return user root folder
+   * @throws ServiceException on error
+   */
+  public ZFolder getUserRoot() throws ServiceException {
+    populateFolderCache();
+    return mUserRoot;
+  }
+
+  public URI getTransportURI(String relativePath) throws ServiceException {
+    String pathPrefix = (relativePath.startsWith("/")) ? "" : "/";
+    try {
+      URI uri = new URI(mTransport.getURI());
+      return uri.resolve(pathPrefix + relativePath);
+    } catch (URISyntaxException e) {
+      throw ZClientException.CLIENT_ERROR("unable to parse URI: " + mTransport.getURI(), e);
+    }
+  }
+
+  public InputStream getResource(URI uri) throws ServiceException {
+    return getResource(uri, getTimeout());
+  }
+
+  private InputStream getResource(URI uri, int msecTimeout) throws ServiceException {
+    HttpGet get = null;
+    try {
+
+      get = new HttpGet(uri.toString());
+      HttpClientBuilder clientBuilder = getHttpClientBuilder(uri);
+      HttpClient client = clientBuilder.build();
+      ClassicHttpResponse response = HttpClientUtil.executeMethod(client, get);
+      int statusCode = response.getCode();
+
+      // parse the response
+      if (statusCode == HttpServletResponse.SC_OK) {
+        return new GetMethodInputStream(response.getEntity().getContent());
+      } else {
+        String msg =
+            String.format(
+                "GET from %s failed, status=%d.  %s",
+                uri, statusCode, response.getReasonPhrase());
+        throw ServiceException.FAILURE(msg, null);
+      }
+    } catch (IOException e) {
+      String msg = String.format("Unable to get resource from '%s' : %s", uri, e.getMessage());
+      throw ZClientException.IO_ERROR(msg, e);
+    }
+  }
+
+  /**
+   * returns a rest URL relative to this mailbox.
+   *
+   * @param relativePath a relative path (i.e., "/Calendar", "Inbox?fmt=rss", etc).
+   * @param alternateUrl alternate url to connect to
+   * @return URI of path
+   * @throws ServiceException on error
+   */
+  private URI getRestURI(String relativePath, String alternateUrl) throws ServiceException {
+    String pathPrefix = "/";
+    if (relativePath.startsWith("/")) {
+      pathPrefix = "";
+    }
+
+    try {
+      String restURI = getAccountInfo(false).getRestURLBase();
+      if (alternateUrl != null) {
+        // parse the URI and extract path
+        URI uri = new URI(restURI);
+        restURI = alternateUrl + uri.getPath();
+      }
+
+      if (restURI == null) {
+        URI uri = new URI(mTransport.getURI());
+        return uri.resolve("/home/" + getName() + pathPrefix + relativePath);
+      } else {
+        return new URI(restURI + pathPrefix + relativePath);
+      }
+    } catch (URISyntaxException e) {
+      throw ZClientException.CLIENT_ERROR("unable to parse URI: " + mTransport.getURI(), e);
+    }
+  }
+
+  /**
+   * @param relativePath a relative path (i.e., "/Calendar", "Inbox?fmt=rss", etc).
+   * @param os the stream to send the output to
+   * @param closeOs whether or not to close the output stream when done
+   * @param msecTimeout connection timeout
+   * @param alternateUrl if not <tt>null</tt>, this URL will be used instead of
+   *     <tt>relativePath</tt>
+   * @throws ServiceException on error
+   */
+  public void getRESTResource(
+      String relativePath,
+      OutputStream os,
+      boolean closeOs,
+      String startTimeArg,
+      String endTimeArg,
+      int msecTimeout,
+      String alternateUrl)
+      throws ServiceException {
+    InputStream in = null;
+    try {
+      in = getRESTResource(relativePath, startTimeArg, endTimeArg, msecTimeout, alternateUrl);
+      ByteUtil.copy(in, false, os, closeOs);
+    } catch (IOException e) {
+      throw ZClientException.IO_ERROR("Unable to get " + relativePath, e);
+    } finally {
+      ByteUtil.closeStream(in);
+    }
+  }
+
+  private InputStream getRESTResource(
+      String relativePath,
+      String startTimeArg,
+      String endTimeArg,
+      int msecTimeout,
+      String alternateUrl)
+      throws ServiceException {
+    String relPathWithParams = relativePath;
+    URI uri = null;
+    if (startTimeArg != null) {
+      String encodedArg = URLEncoder.encode(startTimeArg, StandardCharsets.UTF_8);
+      if (!relPathWithParams.contains("?")) {
+        relPathWithParams = relPathWithParams + "?start=" + encodedArg;
+      } else {
+        relPathWithParams = relPathWithParams + "&start=" + encodedArg;
+      }
+    }
+    if (endTimeArg != null) {
+      String encodedArg = URLEncoder.encode(endTimeArg, StandardCharsets.UTF_8);
+      if (!relPathWithParams.contains("?")) {
+        relPathWithParams = relPathWithParams + "?end=" + encodedArg;
+      } else {
+        relPathWithParams = relPathWithParams + "&end=" + encodedArg;
+      }
+    }
+    uri = getRestURI(relPathWithParams, alternateUrl);
+    return getResource(uri, msecTimeout);
+  }
+
+  /**
+   * @param relativePath a relative path (i.e., "/Calendar", "Inbox?fmt=rss", etc).
+   * @throws ServiceException on error
+   */
+  public InputStream getRESTResource(String relativePath) throws ServiceException {
+    return getRESTResource(relativePath, null, null, getTimeout(), null);
+  }
+
+  /**
+   * @param relativePath a relative path (i.e., "/Calendar", "Inbox?fmt=rss", etc).
+   * @param is the input stream to post
+   * @param closeIs whether to close the input stream when done
+   * @param length length of inputstream, or 0/-1 if length is unknown.
+   * @param contentType optional content-type header value (defaults to "binary")
+   * @param ignoreAndContinueOnError if true, set optional ignore=1 query string parameter
+   * @param preserveAlarms if true, set optional preserveAlarms=1 query string parameter
+   * @param msecTimeout connection timeout in milliseconds, or <tt>-1</tt> for no timeout
+   * @param url alternate url to connect to
+   * @throws ServiceException on error
+   */
+  public void postRESTResource(
+      String relativePath,
+      InputStream is,
+      boolean closeIs,
+      long length,
+      String contentType,
+      boolean ignoreAndContinueOnError,
+      boolean preserveAlarms,
+      int msecTimeout,
+      String alternateUrl)
+      throws ServiceException {
+    HttpPost post = null;
+
+    try {
+      if (ignoreAndContinueOnError) {
+        if (!relativePath.contains("?")) {
+          relativePath = relativePath + "?ignore=1";
+        } else {
+          relativePath = relativePath + "&ignore=1";
+        }
+      }
+      if (preserveAlarms) {
+        if (!relativePath.contains("?")) {
+          relativePath = relativePath + "?preserveAlarms=1";
+        } else {
+          relativePath = relativePath + "&preserveAlarms=1";
+        }
+      }
+      URI uri = getRestURI(relativePath, alternateUrl);
+      post = new HttpPost(uri.toString());
+      HttpClientBuilder clientBuilder = getHttpClientBuilder(uri);
+      clientBuilder.setRetryStrategy(new InputStreamRequestHttpRetryHandler());
+      HttpClient client = clientBuilder.build();
+      int statusCode;
+
+      MultipartEntityBuilder builder = MultipartEntityBuilder.create();
+      builder.addBinaryBody("upfile", is, ContentType.DEFAULT_BINARY, "file");
+      HttpEntity httpEntity = builder.build();
+      post.setEntity(httpEntity);
+      ClassicHttpResponse response = HttpClientUtil.executeMethod(client, post);
+
+      statusCode = response.getCode();
+      // parse the response
+      if (statusCode != HttpServletResponse.SC_OK) {
+        throw ServiceException.FAILURE(
+            "POST failed, status=" + statusCode + " " + response.getCode(),
+            null);
+      }
+    } catch (IOException e) {
+      throw ZClientException.IO_ERROR(e.getMessage(), e);
+    } finally {
+      if (closeIs) {
+        ByteUtil.closeStream(is);
+      }
+      if (post != null) {
+        post.reset();
+      }
+    }
+  }
+
+  public static class ZActionResult {
+    private final String mIds;
+    private final Element mResponse;
+
+    public ZActionResult(Element response) throws ServiceException {
+      String ids = response.getElement(MailConstants.E_ACTION).getAttribute(MailConstants.A_ID);
+      if (ids == null) {
+        ids = "";
+      }
+      mIds = ids;
+      mResponse = response;
+    }
+
+    @Override
+    public String toString() {
+      return String.format("[ZActionResult %s]", mIds);
+    }
+
+    protected Element getResponse() {
+      return mResponse;
+    }
+  }
+
+  Element folderAction(String op, String ids) {
+    Element req = newRequestElement(MailConstants.FOLDER_ACTION_REQUEST);
+    Element actionEl = req.addUniqueElement(MailConstants.E_ACTION);
+    actionEl.addAttribute(MailConstants.A_ID, ids);
+    actionEl.addAttribute(MailConstants.A_OPERATION, op);
+    return actionEl;
+  }
+
+  /**
+   * empties the dumpster
+   *
+   * @throws ServiceException
+   */
+  public void emptyDumpster() throws ServiceException {
+    Element req = newRequestElement(MailConstants.EMPTY_DUMPSTER_REQUEST);
+    invoke(req);
+  }
+
+  // ------------------------
+
+  private ZSearchResult internalSearch(String convId, ZSearchParams params, boolean nest)
+      throws ServiceException {
+    QName name;
+    if (convId != null) {
+      name = MailConstants.SEARCH_CONV_REQUEST;
+    } else if (params.getTypes().equals(ZSearchParams.TYPE_GAL)) {
+      name = AccountConstants.SEARCH_GAL_REQUEST;
+    } else {
+      name = MailConstants.SEARCH_REQUEST;
+    }
+
+    Element req = newRequestElement(name);
+
+    if (params.getTypes().equals(ZSearchParams.TYPE_GAL)) {
+      req.addAttribute(AccountConstants.A_TYPE, GalEntryType.account.name());
+      req.addNonUniqueElement(AccountConstants.E_NAME).setText(params.getQuery());
+      // req.addAttribute(MailConstants.A_SORTBY, SearchSortBy.nameAsc.name());
+
+    }
+
+    req.addAttribute(MailConstants.A_CONV_ID, convId);
+    if (nest) {
+      req.addAttribute(MailConstants.A_NEST_MESSAGES, true);
+    }
+    if (params.getLimit() != 0) {
+      req.addAttribute(MailConstants.A_QUERY_LIMIT, params.getLimit());
+    }
+    if (params.getOffset() != 0) {
+      req.addAttribute(MailConstants.A_QUERY_OFFSET, params.getOffset());
+    }
+    if (params.getSortBy() != null) {
+      req.addAttribute(MailConstants.A_SORTBY, params.getSortBy().name());
+    }
+    if (params.getTypes() != null) {
+      req.addAttribute(MailConstants.A_SEARCH_TYPES, params.getTypes());
+    }
+    if (params.getFetch() != null && params.getFetch() != Fetch.none) {
+      // use "1" for "first" for backward compat until DF is updated
+      req.addAttribute(
+          MailConstants.A_FETCH, params.getFetch() == Fetch.first ? "1" : params.getFetch().name());
+    }
+    if (params.getCalExpandInstStart() != 0) {
+      req.addAttribute(MailConstants.A_CAL_EXPAND_INST_START, params.getCalExpandInstStart());
+    }
+    if (params.getCalExpandInstEnd() != 0) {
+      req.addAttribute(MailConstants.A_CAL_EXPAND_INST_END, params.getCalExpandInstEnd());
+    }
+
+    if (params.isPreferHtml()) {
+      req.addAttribute(MailConstants.A_WANT_HTML, params.isPreferHtml());
+    }
+    if (params.isMarkAsRead()) {
+      req.addAttribute(MailConstants.A_MARK_READ, params.isMarkAsRead());
+    }
+    if (params.isRecipientMode()) {
+      req.addAttribute(MailConstants.A_RECIPIENTS, params.isRecipientMode());
+    }
+    if (params.getField() != null) {
+      req.addAttribute(MailConstants.A_FIELD, params.getField());
+    }
+    if (params.getInDumpster()) {
+      req.addAttribute(MailConstants.A_IN_DUMPSTER, true);
+    }
+    if (params.getIncludeTagDeleted()) {
+      req.addAttribute(MailConstants.A_INCLUDE_TAG_DELETED, true);
+    }
+    if (params.getZimbraFetchMode() != null) {
+      req.addAttribute(MailConstants.A_RESULT_MODE, params.getZimbraFetchMode().toString());
+    }
+    if (!params.getPrefetch()) {
+      req.addAttribute(MailConstants.A_PREFETCH, false);
+    }
+
+    req.addAttribute(MailConstants.E_QUERY, params.getQuery(), Disposition.CONTENT);
+
+    if (params.getCursor() != null) {
+      Cursor cursor = params.getCursor();
+      Element cursorEl = req.addNonUniqueElement(MailConstants.E_CURSOR);
+      if (cursor.getPreviousId() != null) {
+        cursorEl.addAttribute(MailConstants.A_ID, cursor.getPreviousId());
+      }
+      if (cursor.getPreviousSortValue() != null) {
+        cursorEl.addAttribute(MailConstants.A_SORTVAL, cursor.getPreviousSortValue());
+      }
+    }
+
+    Element resp = invoke(req);
+    if (params.getTypes().equals(ZSearchParams.TYPE_GAL)) {
+      try {
+        resp.getAttribute(MailConstants.A_SORTBY);
+
+      } catch (Exception e) {
+        resp.addAttribute(MailConstants.A_SORTBY, params.getSortBy().name());
+      }
+      try {
+        resp.getAttribute(MailConstants.A_QUERY_OFFSET);
+
+      } catch (Exception e) {
+        resp.addAttribute(MailConstants.A_QUERY_OFFSET, params.getOffset());
+      }
+    }
+    return new ZSearchResult(
+        resp, nest, params.getTimeZone() != null ? params.getTimeZone() : getPrefs().getTimeZone());
+  }
+
+  /**
+   * do a search
+   *
+   * @param params search prams
+   * @return search result
+   * @throws ServiceException on error
+   */
+  public ZSearchResult search(ZSearchParams params) throws ServiceException {
+    return internalSearch(null, params, false);
+  }
+
+  /**
+   * do a search, using potentially cached results for efficient paging forward/backward. Search
+   * hits are kept up to date via notifications.
+   *
+   * @param params search prams. Should not change from call to call.
+   * @return search result
+   * @throws ServiceException on error
+   * @param page page of results to return. page size is determined by limit in params.
+   * @param useCache use the cache if possible
+   * @param useCursor true to use search cursors, false to use offsets
+   */
+  public ZSearchPagerResult search(
+      ZSearchParams params, int page, boolean useCache, boolean useCursor) throws ServiceException {
+    lock();
+    try {
+      return mSearchPagerCache.search(this, params, page, useCache, useCursor);
+    } finally {
+      unlock();
+    }
+  }
+
+  /**
+   * do a search conv
+   *
+   * @param convId id of conversation to search
+   * @param params convId onversation id
+   * @return search result
+   * @throws ServiceException on error
+   */
+  public ZSearchResult searchConversation(String convId, ZSearchParams params)
+      throws ServiceException {
+    if (convId == null) {
+      throw ZClientException.CLIENT_ERROR("conversation id must not be null", null);
+    }
+    return internalSearch(convId, params, true);
+  }
+
+  void populateFolderCache() throws ServiceException {
+    if (mUserRoot != null) {
+      if (alwaysRefreshFolders) {
+        noOp();
+      }
+      return;
+    }
+
+    if (mNotifyPreference == null || mNotifyPreference == SessionPreference.full) {
+      noOp();
+      if (mUserRoot != null) {
+        return;
+      }
+    }
+
+    GetFolderRequest req = new GetFolderRequest(null, true);
+    GetFolderResponse res = invokeJaxb(req);
+    Folder root = res.getFolder();
+    ZFolder userRoot = (root != null ? new ZFolder(root, null, this) : null);
+
+    ZRefreshEvent event = new ZRefreshEvent(mSize, userRoot, null);
+    for (ZEventHandler handler : mHandlers) {
+      handler.handleRefresh(event, this);
+    }
+  }
+
+  void populateTagCache() throws ServiceException {
+    if (mNameToTag != null) {
+      return;
+    }
+    if (mNotifyPreference == null || mNotifyPreference == SessionPreference.full) {
+      noOp();
+      if (mNameToTag != null) {
+        return;
+      }
+    }
+
+    List<ZTag> tagList = new ArrayList<>();
+		try {
+			Element response = invoke(newRequestElement(MailConstants.GET_TAG_REQUEST));
+			for (Element t : response.listElements(MailConstants.E_TAG)) {
+				tagList.add(new ZTag(t));
+			}
+		} catch (SoapFaultException sfe) {
+			if (!sfe.getCode().equals(ServiceException.PERM_DENIED)) {
+				throw sfe;
+			}
+		}
+
+		ZRefreshEvent event = new ZRefreshEvent(mSize, null, tagList);
+    for (ZEventHandler handler : mHandlers) {
+      handler.handleRefresh(event, this);
+    }
+  }
+
+  /**
+   * A request that does nothing and always returns nothing. Used to keep a session alive, and
+   * return any pending notifications.
+   *
+   * @throws ServiceException on error
+   */
+  @Override
+  public void noOp() throws ServiceException {
+    invokeJaxb(new NoOpRequest());
+  }
+
+  public enum OwnerBy {
+    BY_ID,
+    BY_NAME
+
+	}
+
+  public enum SharedItemBy {
+    BY_ID,
+    BY_PATH
+
+	}
+
+  /**
+   * enable/disable displaying reminder for shared appointments
+   *
+   * @param mountpointId
+   * @param reminderEnabled
+   * @throws ServiceException
+   */
+  public void enableSharedReminder(String mountpointId, boolean reminderEnabled)
+      throws ServiceException {
+    Element req = newRequestElement(MailConstants.ENABLE_SHARED_REMINDER_REQUEST);
+    Element linkEl = req.addUniqueElement(MailConstants.E_MOUNT);
+    linkEl.addAttribute(MailConstants.A_ID, mountpointId);
+    linkEl.addAttribute(MailConstants.A_REMINDER, reminderEnabled);
+    invoke(req);
+  }
+
+  /**
+   * Sends an iCalendar REPLY object
+   *
+   * @param ical iCalendar data
+   * @throws ServiceException on error
+   */
+  public void iCalReply(String ical, String sender) throws ServiceException {
+    Element req = newRequestElement(MailConstants.ICAL_REPLY_REQUEST);
+    Element icalElem = req.addUniqueElement(MailConstants.E_CAL_ICAL);
+    icalElem.setText(ical);
+    if (sender != null) {
+      icalElem.addAttribute(MailConstants.E_CAL_ATTENDEE, sender);
+    }
+    invoke(req);
+  }
+
+  public static class ZSendMessageResponse {
+
+    private final String mId;
+
+    public ZSendMessageResponse(String id) {
+      mId = id;
+    }
+
+  }
+
+  public static class ZOutgoingMessage {
+    private List<ZEmailAddress> mAddresses;
+    private String mSubject;
+    private String mPriority;
+    private MessagePart mMessagePart;
+    private String mAttachmentUploadId;
+    private String mMessageId;
+    private String mReplyType;
+    private String mIdentityId;
+
+    public static class MessagePart {
+      private String mContentType;
+      private final String mContent;
+
+      /**
+       * create a new message part with the given content type and content.
+       *
+       * @param contentType MIME content type
+       * @param content content for the part (null if content-type is multi-part)
+       */
+      public MessagePart(String contentType, String content) {
+        mContent = content;
+        mContentType = contentType;
+      }
+
+			public Element toElement(Element parent) {
+        Element mpEl = parent.addNonUniqueElement(MailConstants.E_MIMEPART);
+        mpEl.addAttribute(MailConstants.A_CONTENT_TYPE, mContentType);
+        if (mContent != null) {
+          mpEl.addNonUniqueElement(MailConstants.E_CONTENT).setText(mContent);
+        }
+
+				return mpEl;
+      }
+    }
+
+    public List<ZEmailAddress> getAddresses() {
+      return mAddresses;
+    }
+
+    public void setAddresses(List<ZEmailAddress> addresses) {
+      mAddresses = addresses;
+    }
+
+    public String getAttachmentUploadId() {
+      return mAttachmentUploadId;
+    }
+
+    public void setAttachmentUploadId(String attachmentUploadId) {
+      mAttachmentUploadId = attachmentUploadId;
+    }
+
+    public MessagePart getMessagePart() {
+      return mMessagePart;
+    }
+
+    public void setMessagePart(MessagePart messagePart) {
+      mMessagePart = messagePart;
+    }
+
+    public String getMessageId() {
+      return mMessageId;
+    }
+
+		public String getReplyType() {
+      return mReplyType;
+    }
+
+		public String getSubject() {
+      return mSubject;
+    }
+
+    public void setSubject(String subject) {
+      mSubject = subject;
+    }
+
+    public String getPriority() {
+      return mPriority;
+    }
+
+	}
+
+  public Element getMessageElement(Element req, ZOutgoingMessage message, ZMountpoint mountpoint) {
+    Element m = req.addNonUniqueElement(MailConstants.E_MSG);
+
+    String id = null;
+    if (mountpoint != null) {
+      // Use normalized id for a shared folder
+      int idx = id.indexOf(":");
+      if (idx != -1) {
+        id = id.substring(idx + 1);
+      }
+    }
+    if (id != null) {
+      m.addAttribute(MailConstants.A_ORIG_ID, id);
+    }
+
+    String msgId = message.getMessageId();
+    if (msgId != null) {
+      m.addAttribute(MailConstants.A_ID, msgId);
+    }
+
+    String draftId = null;
+    if (draftId != null) {
+      m.addAttribute(MailConstants.A_DRAFT_ID, draftId);
+    }
+
+    if (message.getReplyType() != null) {
+      m.addAttribute(MailConstants.A_REPLY_TYPE, message.getReplyType());
+    }
+
+    if (message.getAddresses() != null) {
+      for (ZEmailAddress addr : message.getAddresses()) {
+        if (mountpoint != null && addr.getType().equals(ZEmailAddress.EMAIL_TYPE_FROM)) {
+          //  For on behalf of messages, replace the from: and add a sender:
+          Element e = m.addNonUniqueElement(MailConstants.E_EMAIL);
+          e.addAttribute(MailConstants.A_TYPE, ZEmailAddress.EMAIL_TYPE_SENDER);
+          e.addAttribute(MailConstants.A_ADDRESS, addr.getAddress());
+
+          e = m.addNonUniqueElement(MailConstants.E_EMAIL);
+          e.addAttribute(MailConstants.A_TYPE, ZEmailAddress.EMAIL_TYPE_FROM);
+          e.addAttribute(MailConstants.A_ADDRESS, mountpoint.getOwnerDisplayName());
+        } else {
+          Element e = m.addNonUniqueElement(MailConstants.E_EMAIL);
+          e.addAttribute(MailConstants.A_TYPE, addr.getType());
+          e.addAttribute(MailConstants.A_ADDRESS, addr.getAddress());
+          e.addAttribute(MailConstants.A_PERSONAL, addr.getPersonal());
+        }
+      }
+    }
+
+    if (message.getSubject() != null) {
+      m.addNonUniqueElement(MailConstants.E_SUBJECT).setText(message.getSubject());
+    }
+
+    if (message.getPriority() != null && message.getPriority().length() != 0) {
+      m.addAttribute(MailConstants.A_FLAGS, message.getPriority());
+    }
+
+    if (message.getMessagePart() != null) {
+      message.getMessagePart().toElement(m);
+    }
+
+    Element attach = null;
+
+    if (message.getAttachmentUploadId() != null) {
+      attach = m.addNonUniqueElement(MailConstants.E_ATTACH);
+      attach.addAttribute(MailConstants.A_ATTACHMENT_ID, message.getAttachmentUploadId());
+    }
+    return m;
+  }
+
+  private ZMountpoint getMountpoint(ZOutgoingMessage message) throws ServiceException {
+    ZMountpoint mountpoint = null;
+    String oringinalId = null;
+    if (oringinalId != null) {
+      ZGetMessageParams params = new ZGetMessageParams();
+      params.setId(oringinalId);
+      params.setPart("");
+      ZMessage original = getMessage(params);
+      ZFolder folder = new ZMailboxFolders(this).getFolderById(original.getFolderId());
+      if (folder instanceof ZMountpoint) {
+        mountpoint = (ZMountpoint) folder;
+      }
+    }
+    return mountpoint;
+  }
+
+  public ZSendMessageResponse sendMessage(
+      ZOutgoingMessage message, String sendUid, boolean needCalendarSentByFixup)
+      throws ServiceException {
+    Element req = newRequestElement(MailConstants.SEND_MSG_REQUEST);
+
+    if (sendUid != null && sendUid.length() > 0) {
+      req.addAttribute(MailConstants.A_SEND_UID, sendUid);
+    }
+
+    if (needCalendarSentByFixup) {
+      req.addAttribute(MailConstants.A_NEED_CALENDAR_SENTBY_FIXUP, needCalendarSentByFixup);
+    }
+
+    ZMountpoint mountpoint = getMountpoint(message);
+
+    //noinspection UnusedDeclaration
+    getMessageElement(req, message, mountpoint);
+
+    String requestedAccountId = mountpoint == null ? null : mountpoint.getOwnerId();
+    Element resp = invoke(req, requestedAccountId);
+    Element msg = resp.getOptionalElement(MailConstants.E_MSG);
+    String id = msg == null ? null : msg.getAttribute(MailConstants.A_ID, null);
+    return new ZSendMessageResponse(id);
+  }
+
+  public void createIdentity(ZIdentity identity) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.CREATE_IDENTITY_REQUEST);
+    identity.toElement(req);
+    invoke(req);
+  }
+
+  public List<ZIdentity> getIdentities() throws ServiceException {
+    GetIdentitiesResponse res = invokeJaxb(new GetIdentitiesRequest());
+    return ListUtil.newArrayList(res.getIdentities(), SoapConverter.FROM_SOAP_IDENTITY::apply);
+  }
+
+  public void deleteIdentity(String name) throws ServiceException {
+    deleteIdentity(IdentityBy.name, name);
+  }
+
+  public void deleteIdentity(IdentityBy by, String key) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.DELETE_IDENTITY_REQUEST);
+    if (by == IdentityBy.name) {
+      req.addUniqueElement(AccountConstants.E_IDENTITY).addAttribute(AccountConstants.A_NAME, key);
+    } else if (by == IdentityBy.id) {
+      req.addUniqueElement(AccountConstants.E_IDENTITY).addAttribute(AccountConstants.A_ID, key);
+    }
+    invoke(req);
+  }
+
+  public void modifyIdentity(ZIdentity identity) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.MODIFY_IDENTITY_REQUEST);
+    identity.toElement(req);
+    invoke(req);
+  }
+
+  public ZFilterRules getIncomingFilterRules() throws ServiceException {
+    return getIncomingFilterRules(false);
+  }
+
+  public ZFilterRules getOutgoingFilterRules() throws ServiceException {
+    return getOutgoingFilterRules(false);
+  }
+
+  public ZFilterRules getIncomingFilterRules(boolean refresh) throws ServiceException {
+    if (incomingRules == null || refresh) {
+      GetFilterRulesResponse resp = invokeJaxb(new GetFilterRulesRequest());
+      incomingRules = new ZFilterRules(resp.getFilterRules());
+    }
+    return new ZFilterRules(incomingRules);
+  }
+
+  public ZFilterRules getOutgoingFilterRules(boolean refresh) throws ServiceException {
+    if (outgoingRules == null || refresh) {
+      GetOutgoingFilterRulesResponse resp = invokeJaxb(new GetOutgoingFilterRulesRequest());
+      outgoingRules = new ZFilterRules(resp.getFilterRules());
+    }
+    return new ZFilterRules(outgoingRules);
+  }
+
+  public void saveIncomingFilterRules(ZFilterRules rules) throws ServiceException {
+    ModifyFilterRulesRequest req = new ModifyFilterRulesRequest();
+    req.addFilterRules(rules.toJAXB());
+    invokeJaxb(req);
+    incomingRules = new ZFilterRules(rules);
+  }
+
+  public void saveOutgoingFilterRules(ZFilterRules rules) throws ServiceException {
+    ModifyOutgoingFilterRulesRequest req = new ModifyOutgoingFilterRulesRequest();
+    req.addFilterRule(rules.toJAXB());
+    invokeJaxb(req);
+    outgoingRules = new ZFilterRules(rules);
+  }
+
+  public enum GalEntryType {
+    account,
+    resource,
+    all
+
+	}
+
+  public static class ZSearchGalResult {
+    private final boolean mMore;
+    private final List<ZContact> mContacts;
+    private final String mQuery;
+    private final GalEntryType mType;
+
+    public ZSearchGalResult(
+        List<ZContact> contacts, boolean more, String query, GalEntryType type) {
+      mMore = more;
+      mContacts = contacts;
+      mQuery = query;
+      mType = type;
+    }
+
+    public List<ZContact> getContacts() {
+      return mContacts;
+    }
+
+  }
+
+  public ZSearchGalResult autoCompleteGal(String query, GalEntryType type, int limit)
+      throws ServiceException {
+    Element req = newRequestElement(AccountConstants.AUTO_COMPLETE_GAL_REQUEST);
+    if (type != null) {
+      req.addAttribute(AccountConstants.A_TYPE, type.name());
+    }
+    req.addAttribute(AccountConstants.A_LIMIT, limit);
+    req.addNonUniqueElement(AccountConstants.E_NAME).setText(query);
+    Element resp = invoke(req);
+    List<ZContact> contacts = new ArrayList<>();
+    for (Element contact : resp.listElements(MailConstants.E_CONTACT)) {
+      contacts.add(new ZContact(contact, true, this));
+    }
+    return new ZSearchGalResult(
+        contacts, resp.getAttributeBool(AccountConstants.A_MORE, false), query, type);
+  }
+
+  public static class ZApptSummaryResult {
+    private final String mFolderId;
+    private final List<ZAppointmentHit> mAppointments;
+    private final long mStart;
+    private final long mEnd;
+    private final TimeZone mTimeZone;
+    private final String mQuery;
+
+    ZApptSummaryResult(
+        long start,
+        long end,
+        String folderId,
+        TimeZone timeZone,
+        List<ZAppointmentHit> appointments,
+        String query) {
+      mFolderId = folderId;
+      mAppointments = appointments;
+      mStart = start;
+      mEnd = end;
+      mTimeZone = timeZone;
+      mQuery = query;
+    }
+
+    public String getFolderId() {
+      return mFolderId;
+    }
+
+    public TimeZone getTimeZone() {
+      return mTimeZone;
+    }
+
+    public long getStart() {
+      return mStart;
+    }
+
+    public long getEnd() {
+      return mEnd;
+    }
+
+    public List<ZAppointmentHit> getAppointments() {
+      return mAppointments;
+    }
+
+    public String getQuery() {
+      return mQuery;
+    }
+  }
+
+  public static class ZGetMiniCalResult {
+    private final Set<String> mDates;
+    private final List<ZMiniCalError> mErrors;
+
+    public ZGetMiniCalResult(Set<String> dates, List<ZMiniCalError> errors) {
+      mDates = dates;
+      mErrors = errors;
+    }
+
+    public Set<String> getDates() {
+      return mDates;
+    }
+
+    public List<ZMiniCalError> getErrors() {
+      return mErrors;
+    }
+  }
+
+  public static class ZMiniCalError {
+    private final String mFolderId;
+    private final String mErrCode;
+    private final String mErrMsg;
+
+    public ZMiniCalError(String folderId, String errcode, String errmsg) {
+      mFolderId = folderId;
+      mErrCode = errcode;
+      mErrMsg = errmsg;
+    }
+
+    public String getFolderId() {
+      return mFolderId;
+    }
+
+    public String getErrCode() {
+      return mErrCode;
+    }
+
+    public String getErrMsg() {
+      return mErrMsg;
+    }
+  }
+
+  public ZGetMiniCalResult getMiniCal(long startMsec, long endMsec, String[] folderIds)
+      throws ServiceException {
+    lock();
+    try {
+      Set<String> dates = mApptSummaryCache.getMiniCal(startMsec, endMsec, folderIds);
+      List<ZMiniCalError> errors = null;
+
+      if (dates == null) {
+        Element req = newRequestElement(MailConstants.GET_MINI_CAL_REQUEST);
+        req.addAttribute(MailConstants.A_CAL_START_TIME, startMsec);
+        req.addAttribute(MailConstants.A_CAL_END_TIME, endMsec);
+        for (String folderId : folderIds) {
+          Element folderElem = req.addNonUniqueElement(MailConstants.E_FOLDER);
+          folderElem.addAttribute(MailConstants.A_ID, folderId);
+        }
+        Element resp = invoke(req);
+        dates = new HashSet<>();
+        for (Element date : resp.listElements(MailConstants.E_CAL_MINICAL_DATE)) {
+          dates.add(date.getTextTrim());
+        }
+        mApptSummaryCache.putMiniCal(dates, startMsec, endMsec, folderIds);
+        for (Element error : resp.listElements(MailConstants.E_ERROR)) {
+          String fid = error.getAttribute(MailConstants.A_ID);
+          String code = error.getAttribute(MailConstants.A_CAL_CODE);
+          String msg = error.getTextTrim();
+          if (errors == null) {
+            errors = new ArrayList<>();
+          }
+          errors.add(new ZMiniCalError(fid, code, msg));
+        }
+      }
+      return new ZGetMiniCalResult(dates, errors);
+    } finally {
+      unlock();
+    }
+  }
+
+  /**
+   * @param query optional seach query to limit appts returend
+   * @param startMsec starting time of range, in msecs
+   * @param endMsec ending time of range, in msecs
+   * @param folderIds list of folder ids
+   * @param timeZone TimeZone used to correct allday appts
+   * @param types ZSearchParams.TYPE_APPOINTMENT. If null, TYPE_APPOINTMENT is used.
+   * @return list of appts within the specified range
+   * @throws ServiceException on error
+   */
+  public List<ZApptSummaryResult> getApptSummaries(
+      String query,
+      long startMsec,
+      long endMsec,
+      String[] folderIds,
+      TimeZone timeZone,
+      String types)
+      throws ServiceException {
+    lock();
+    try {
+      if (types == null) {
+        types = ZSearchParams.TYPE_APPOINTMENT;
+      }
+      if (query == null) {
+        query = "";
+      }
+      if (folderIds == null || folderIds.length == 0) {
+        folderIds = new String[] {ZFolder.ID_CALENDAR};
+      }
+
+      List<ZApptSummaryResult> summaries = new ArrayList<>();
+      List<String> idsToFetch = new ArrayList<>(folderIds.length);
+
+      for (String folderId : folderIds) {
+        if (folderId == null) {
+          folderId = ZFolder.ID_CALENDAR;
+        }
+        ZApptSummaryResult cached =
+            mApptSummaryCache.get(startMsec, endMsec, folderId, timeZone, query);
+        if (cached == null) {
+          idsToFetch.add(folderId);
+        } else {
+          summaries.add(cached);
+        }
+      }
+
+      Map<String, ZApptSummaryResult> folder2List = new HashMap<>();
+      Map<String, String> folderIdMapper = new HashMap<>();
+
+      String targetId = mTransport.getTargetAcctId();
+
+      if (!idsToFetch.isEmpty()) {
+        StringBuilder searchQuery = new StringBuilder();
+        searchQuery.append("(");
+        for (String folderId : idsToFetch) {
+          if (searchQuery.length() > 1) {
+            searchQuery.append(" or ");
+          }
+          searchQuery.append("inid:").append("\"").append(folderId).append("\"");
+          // folder2List.
+          List<ZAppointmentHit> appts = new ArrayList<>();
+          ZApptSummaryResult result =
+              new ZApptSummaryResult(startMsec, endMsec, folderId, timeZone, appts, query);
+          summaries.add(result);
+          folder2List.put(folderId, result);
+          ZFolder folder = targetId != null ? null : new ZMailboxFolders(this).getFolderById(folderId);
+          if (folder instanceof ZMountpoint) {
+            folderIdMapper.put(((ZMountpoint) folder).getCanonicalRemoteId(), folderId);
+          } else if (targetId != null) {
+            folderIdMapper.put(mTransport.getTargetAcctId() + ":" + folderId, folderId);
+            folderIdMapper.put(folderId, folderId);
+          } else {
+            folderIdMapper.put(folderId, folderId);
+          }
+        }
+        searchQuery.append(")");
+
+        if (query.length() > 0) {
+          searchQuery.append("AND (").append(query).append(")");
+        }
+
+        ZSearchParams params = new ZSearchParams(searchQuery.toString());
+        params.setCalExpandInstStart(startMsec);
+        params.setCalExpandInstEnd(endMsec);
+        params.setTypes(types);
+        params.setLimit(2000);
+        params.setSortBy(SearchSortBy.none);
+        params.setTimeZone(timeZone);
+
+        int offset = 0;
+        int n = 0;
+        // really while(true), but add in a safety net?
+        while (n++ < 100) {
+          params.setOffset(offset);
+          ZSearchResult result = search(params);
+          for (ZSearchHit hit : result.getHits()) {
+            offset++;
+            if (hit instanceof ZAppointmentHit as) {
+							String fid = folderIdMapper.get(as.getFolderId());
+              if (fid == null) {
+                fid = as.getFolderId();
+              }
+              ZApptSummaryResult r = folder2List.get(fid);
+              if (r == null) {
+                List<ZAppointmentHit> appts = new ArrayList<>();
+                r = new ZApptSummaryResult(startMsec, endMsec, fid, timeZone, appts, query);
+                summaries.add(r);
+                folder2List.put(fid, r);
+              }
+              r.getAppointments().add(as);
+            }
+          }
+          List<ZSearchHit> hits = result.getHits();
+          if (result.hasMore() && !hits.isEmpty()) {
+            params.setOffset(offset);
+          } else {
+            break;
+          }
+        }
+        for (ZApptSummaryResult r : folder2List.values()) {
+          mApptSummaryCache.add(r, timeZone);
+        }
+      }
+      return summaries;
+    } finally {
+      unlock();
+    }
+  }
+
+  public CalendarItemInfo getRemoteCalItemByUID(
+      String requestedAccountId, String uid, boolean includeInvites, boolean includeContent)
+      throws ServiceException {
+    GetAppointmentResponse resp =
+        invokeJaxbOnTargetAccount(
+            GetAppointmentRequest.createForUidInvitesContent(uid, includeInvites, includeContent),
+            requestedAccountId);
+    return resp == null ? null : resp.getItem();
+  }
+
+  public enum ZFreeBusySlotType {
+    FREE,
+    BUSY,
+    TENTATIVE,
+    UNAVAILABLE,
+    NODATA
+
+	}
+
+  private void updateSigs() {
+    try {
+      if (mGetInfoResult != null) {
+        mGetInfoResult.setSignatures(getSignatures());
+      }
+    } catch (ServiceException e) {
+      /* ignore */
+    }
+  }
+
+  public String createSignature(ZSignature signature) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.CREATE_SIGNATURE_REQUEST);
+    signature.toElement(req);
+    String id =
+        invoke(req).getElement(AccountConstants.E_SIGNATURE).getAttribute(AccountConstants.A_ID);
+    updateSigs();
+    return id;
+  }
+
+  public List<ZSignature> getSignatures() throws ServiceException {
+    GetSignaturesResponse res = invokeJaxb(new GetSignaturesRequest());
+    return ListUtil.newArrayList(res.getSignatures(), SoapConverter.FROM_SOAP_SIGNATURE::apply);
+  }
+
+  public void deleteSignature(String id) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.DELETE_SIGNATURE_REQUEST);
+    req.addNonUniqueElement(AccountConstants.E_SIGNATURE).addAttribute(AccountConstants.A_ID, id);
+    invoke(req);
+    updateSigs();
+  }
+
+  public void modifySignature(ZSignature signature) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.MODIFY_SIGNATURE_REQUEST);
+    signature.toElement(req);
+    invoke(req);
+    updateSigs();
+  }
+
+  public List<ZAce> getRights(String[] rights) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.GET_RIGHTS_REQUEST);
+    if (rights != null) {
+      for (String right : rights) {
+        req.addNonUniqueElement(AccountConstants.E_ACE)
+            .addAttribute(AccountConstants.A_RIGHT, right);
+      }
+    }
+    Element resp = invoke(req);
+    List<ZAce> result = new ArrayList<>();
+    for (Element ace : resp.listElements(AccountConstants.E_ACE)) {
+      result.add(new ZAce(ace));
+    }
+    return result;
+  }
+
+  public List<ZAce> grantRight(ZAce ace) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.GRANT_RIGHTS_REQUEST);
+    ace.toElement(req);
+    Element resp = invoke(req);
+    List<ZAce> result = new ArrayList<>();
+    for (Element a : resp.listElements(AccountConstants.E_ACE)) {
+      result.add(new ZAce(a));
+    }
+    return result;
+  }
+
+  public List<ZAce> revokeRight(ZAce ace) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.REVOKE_RIGHTS_REQUEST);
+    ace.toElement(req);
+    Element resp = invoke(req);
+    List<ZAce> result = new ArrayList<>();
+    for (Element a : resp.listElements(AccountConstants.E_ACE)) {
+      result.add(new ZAce(a));
+    }
+    return result;
+  }
+
+  public boolean checkRights(String name, List<String> rights) throws ServiceException {
+    Element req = newRequestElement(AccountConstants.CHECK_RIGHTS_REQUEST);
+    Element eTarget = req.addNonUniqueElement(AccountConstants.E_TARGET);
+    eTarget.addAttribute(AccountConstants.A_TARGET_TYPE, "account");
+    eTarget.addAttribute(AccountConstants.A_TARGET_BY, "name");
+    eTarget.addAttribute(AccountConstants.A_KEY, name);
+
+    for (String right : rights) {
+      Element eRight = eTarget.addNonUniqueElement(AccountConstants.E_RIGHT);
+      eRight.setText(right);
+    }
+    Element resp = invoke(req);
+    Element eTargetResp = resp.getElement(AccountConstants.E_TARGET);
+    boolean allow = eTargetResp.getAttributeBool(AccountConstants.A_ALLOW);
+
+    return allow;
+  }
+
+  @Override
+  public String toString() {
+    String main = "";
+    String aux = authName != null ? " auth=" + authName : "";
+    try {
+      main = getName();
+    } catch (ServiceException e) {
+      if (mTransport != null) {
+        String targ = mTransport.getTargetAcctName();
+        if (targ == null) {
+          targ = mTransport.getTargetAcctId();
+        }
+        if (targ != null) {
+          main = "targ=" + targ;
+        }
+      }
+    }
+    return String.format("[ZMailbox %s%s]", main, aux);
+  }
+
+  public void logout() throws ZClientException {
+    if (mAuthToken == null) {
+      return;
+    }
+    EndSessionRequest logout = new EndSessionRequest();
+    logout.setLogOff(true);
+    try {
+      invokeJaxb(logout);
+    } catch (ServiceException e) {
+      // do not thrown an exception if the authtoken has already expired as when user us redirected
+      // to logout tag when authtoken expires.
+      if (!ServiceException.AUTH_EXPIRED.equals(e.getCode())) {
+        throw ZClientException.CLIENT_ERROR("Failed to log out", e);
+      }
+    }
+  }
+
+  public static String resolveUrl(String url, boolean isAdmin) throws ZClientException {
+    String resolvedUrl = url;
+    try {
+      URI uri = new URI(resolvedUrl);
+
+      if (isAdmin && uri.getPort() == -1) {
+        uri =
+            new URI(
+                "https",
+                uri.getUserInfo(),
+                uri.getHost(),
+                ADMIN_PORT,
+                uri.getPath(),
+                uri.getQuery(),
+                uri.getFragment());
+        resolvedUrl = uri.toString();
+      }
+
+      String service =
+          (uri.getPort() == ADMIN_PORT)
+              ? AdminConstants.ADMIN_SERVICE_URI
+              : AccountConstants.USER_SERVICE_URI;
+      if (uri.getPath() == null || uri.getPath().length() <= 1) {
+        if (resolvedUrl.charAt(resolvedUrl.length() - 1) == '/') {
+          resolvedUrl = resolvedUrl.substring(0, resolvedUrl.length() - 1) + service;
+        } else {
+          resolvedUrl = resolvedUrl + service;
+        }
+      }
+      return resolvedUrl;
+    } catch (URISyntaxException e) {
+      throw ZClientException.CLIENT_ERROR("invalid URL: " + resolvedUrl, e);
+    }
+  }
+
+  private void lock() {
+    // ZMailboxLock doesn't need to differentiate between read and write locks
+    lock(false);
+  }
+
+  /** Acquire an in process lock relevant for this type of MailboxStore */
+  @Override
+  public void lock(boolean write) {
+    lock.lock();
+  }
+
+  /** Release an in process lock relevant for this type of MailboxStore */
+  @Override
+  public void unlock() {
+    lock.release();
+  }
+
+  static String itemIdsToString(Collection<ItemIdentifier> ids) {
+    List<String> itemIds = new ArrayList<>();
+    for (ItemIdentifier itemIdentifer : ids) {
+      itemIds.add(itemIdentifer.toString());
+    }
+    return Joiner.on(",").join(itemIds);
+  }
+
+  /**
+   * Returns the change sequence number for the most recent transaction. This will be either the
+   * change number for the current transaction or, if no database changes have yet been made in this
+   * transaction, the sequence number for the last committed change.
+   */
+  @Override
+  public int getLastChangeID() {
+    return lastChange.getId();
+  }
+
+  public LastChange getLastChange() {
+    return lastChange;
+  }
+
+  public static class OpenIMAPFolderParams {
+
+    private static final int DEFAULT_LIMIT = 1000;
+    private final ItemIdentifier folderId;
+    private int limit;
+    private String cursorId;
+
+    public OpenIMAPFolderParams(ItemIdentifier folderIdent) {
+      this.folderId = folderIdent;
+      this.limit = DEFAULT_LIMIT;
+      this.cursorId = null;
+    }
+
+    public ItemIdentifier getFolderId() {
+      return folderId;
+    }
+
+    public void setLimit(int limit) {
+      this.limit = limit;
+    }
+
+    public int getLimit() {
+      return limit;
+    }
+
+    public void setCursorId(String id) {
+      this.cursorId = id;
+    }
+
+    public String getCursorId() {
+      return cursorId;
+    }
+  }
+
+  public static class TagSpecifier {
+    private final String identifier;
+    private final boolean isIds;
+
+    private TagSpecifier(String identifier, boolean isIds) {
+      this.identifier = identifier;
+      this.isIds = isIds;
+    }
+
+    public static TagSpecifier tagById(String tagId) {
+      return new TagSpecifier(tagId, true);
+    }
+
+    public static TagSpecifier tagByName(String tagName) {
+      return new TagSpecifier(tagName, false);
+    }
+
+    public void encodeTags(Element el) {
+      if (identifier != null && identifier.length() > 0) {
+        el.addAttribute(isIds ? MailConstants.A_TAGS : MailConstants.A_TAG_NAMES, identifier);
+      }
+    }
+  }
+
+  public void setCurWaitSetID(String id) {
+    mCurWaitSetID = id;
+  }
+
+  public void unsetCurWaitSetID() {
+    mCurWaitSetID = null;
+  }
+}

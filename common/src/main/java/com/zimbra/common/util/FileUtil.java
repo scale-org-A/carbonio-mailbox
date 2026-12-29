@@ -1,0 +1,447 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+/*
+ * Created on 2004. 6. 17.
+ *
+ * TODO To change the template for this generated file go to
+ * Window - Preferences - Java - Code Generation - Code and Comments
+ */
+package com.zimbra.common.util;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+
+import com.zimbra.common.localconfig.LC;
+
+/**
+ * @author jhahm
+ */
+public class FileUtil {
+
+	private static final int COPYBUFLEN = Math.max(LC.zimbra_store_copy_buffer_size_kb.intValue(), 1) * 1024;
+	private static final long NIO_COPY_CHUNK_SIZE = Math.max(LC.zimbra_nio_file_copy_chunk_size_kb.longValue(), 1) * 1024;
+
+	public static void copy(String src, String dest) throws IOException {
+		copy(new File(src), new File(dest));
+	}
+
+    public static void copy(File from, File to) throws IOException {
+        copy(from, to, false);
+    }
+
+    /**
+     * GZIP compress file src into file dest.
+     */
+    public static void compress(File src, File dest, boolean sync) throws IOException {
+        FileInputStream fin = null;
+        GZIPOutputStream fout = null;
+        boolean isComplete = false;
+
+        try {
+            fin = new FileInputStream(src);
+            FileOutputStream fos = new FileOutputStream(dest);
+            fout = new GZIPOutputStream(fos);
+            byte[] buf = new byte[COPYBUFLEN];
+            int byteRead;
+            while ((byteRead = fin.read(buf)) != -1) {
+                fout.write(buf, 0, byteRead);
+            }
+            if (sync)
+                fos.getChannel().force(true);
+            isComplete = true;
+        } finally {
+            if (fin != null) {
+                try {
+                    fin.close();
+                } catch (IOException ioe) {
+                    ZimbraLog.misc.warn("FileUtil.compress(" + src + "," + dest + "): ignoring exception while closing input channel", ioe);
+                }
+            }
+            if (fout != null) {
+                try {
+                    fout.close();
+                } catch (IOException ioe) {
+                    ZimbraLog.misc.warn("FileUtil.compress(" + src + "," + dest + "): ignoring exception while closing output channel", ioe);
+                }
+            }
+            if (!isComplete) {
+                dest.delete();
+            }
+        }
+    }
+
+    /**
+     * GZip uncompresses the data stored in <tt>src</tt> and writes the uncompressed
+     * data to <tt>dest</tt>.
+     * @param src compressed file
+     * @param dest uncompressed output file
+     * @sync <tt>true</tt> to fsync writes
+     */
+    public static void uncompress(File src, File dest, boolean sync) throws IOException {
+        try (InputStream input = new FileInputStream(src)) {
+            uncompress(new GZIPInputStream(input), dest, sync);
+        }
+    }
+
+    /**
+     * GZip uncompresses the data returned by <tt>in</tt> and writes the uncompressed
+     * data to <tt>dest</tt>.  Closes the <tt>in</tt> automatically.
+     * @param in gzip-compressed data stream
+     * @param dest output file
+     * @sync <tt>true</tt> to fsync writes
+     */
+    public static void uncompress(InputStream in, File dest, boolean sync) throws IOException {
+        FileOutputStream fout = null;
+        boolean isComplete = false;
+        try {
+            fout = new FileOutputStream(dest);
+            byte[] buf = new byte[COPYBUFLEN];
+            int byteRead;
+            while ((byteRead = in.read(buf)) != -1) {
+                fout.write(buf, 0, byteRead);
+            }
+            if (sync)
+                fout.getChannel().force(true);
+            isComplete = true;
+        } finally {
+            ByteUtil.closeStream(in);
+            ByteUtil.closeStream(fout);
+            if (!isComplete) {
+                dest.delete();
+            }
+        }
+    }
+
+    /**
+     * Returns <tt>true</tt> if the given file is gzipped.
+     */
+    public static boolean isGzipped(File file) throws IOException {
+        InputStream in = null;
+        try {
+            FileInputStream fin = new FileInputStream(file);
+            in = new BufferedInputStream(fin, 2);
+            return ByteUtil.isGzipped(in);
+        } finally {
+            ByteUtil.closeStream(in);
+        }
+    }
+
+    public static void copy(File from, File to, boolean sync) throws IOException {
+        FileInputStream fin = null;
+        FileOutputStream fout = null;
+        boolean isComplete = false;
+        try {
+            fin = new FileInputStream(from);
+            fout = new FileOutputStream(to);
+            FileChannel cin = fin.getChannel();
+            FileChannel cout = fout.getChannel();
+            long length = cin.size();
+            long offset = 0;
+            long bytesLeft = length;
+            while (bytesLeft > 0) {
+                long chunkSize = Math.min(NIO_COPY_CHUNK_SIZE, bytesLeft);
+                long bytesCopied = cin.transferTo(offset, chunkSize, cout);
+                if (bytesCopied != chunkSize) {
+                    throw new IOException("FileUtil.copy(" + from + "," + to + "): incomplete transfer; expected=" +
+                        chunkSize + " bytes, actual=" + bytesCopied + " bytes");
+                }
+                offset += bytesCopied;
+                bytesLeft -= bytesCopied;
+            }
+            if (sync)
+                cout.force(true);
+            isComplete = true;
+        } finally {
+            if (fin != null) {
+                try {
+                    fin.close();
+                } catch (IOException ioe) {
+                    ZimbraLog.misc.warn("FileUtil.copy(" + from + "," + to + "): ignoring exception while closing input channel", ioe);
+                }
+            }
+            if (fout != null) {
+                fout.close();
+            }
+            if (!isComplete) {
+                to.delete();
+            }
+        }
+    }
+
+    public static void copyOIO(File src, File dest) throws IOException {
+        copyOIO(src, dest, false);
+    }
+
+    public static void copyOIO(File src, File dest, boolean sync) throws IOException {
+        byte[] buf = new byte[COPYBUFLEN];
+        copyOIO(src, dest, buf, sync);
+    }
+
+    public static void copyOIO(File src, File dest, byte[] buf) throws IOException {
+        copyOIO(src, dest, buf, false);
+    }
+
+    public static void copyOIO(File src, File dest, byte[] buf, boolean sync) throws IOException {
+      boolean isComplete = false;
+      try (FileInputStream fis = new FileInputStream(src); FileOutputStream fos = new FileOutputStream(dest)) {
+        int byteRead;
+        while ((byteRead = fis.read(buf)) != -1) {
+          fos.write(buf, 0, byteRead);
+        }
+        if (sync)
+          fos.getChannel().force(true);
+        isComplete = true;
+      } finally {
+        if (!isComplete) {
+          dest.delete();
+        }
+      }
+    }
+
+    /**
+     * Copy an input stream to file.
+     * @param in
+     * @param closeIn If true, input stream is closed before returning, even
+     *                when there is an error
+     * @param dest
+     * @throws IOException
+     */
+    public static void copy(InputStream in, boolean closeIn, File dest) throws IOException {
+        boolean isComplete = false;
+        try {
+          try (FileOutputStream fos = new FileOutputStream(dest)) {
+            byte[] buf = new byte[COPYBUFLEN];
+            int byteRead;
+            while ((byteRead = in.read(buf)) != -1) {
+              fos.write(buf, 0, byteRead);
+            }
+            isComplete = true;
+          }
+        } finally {
+            if (closeIn)
+                ByteUtil.closeStream(in);
+            if (!isComplete) {
+                dest.delete();
+            }
+        }
+    }
+
+    public static int copyDirectory(File srcDir, File destDir) throws IOException {
+        int filesCopied = 0;
+        File[] files = srcDir.listFiles();
+        if (files == null)
+            return 0;
+        ensureDirExists(destDir);
+        // Process files.
+        for (File file : files) {
+            if (file.isFile()) {
+                File dest = new File(destDir, file.getName());
+                copyOIO(file, dest);
+                filesCopied++;
+            }
+        }
+        // Process directories.
+        for (File file : files) {
+            if (file.isDirectory()) {
+                String name = file.getName();
+                if (name != "." && name != "..") {
+                    File subDestDir = new File(destDir, file.getName());
+                    filesCopied += copyDirectory(file, subDestDir);
+                }
+            }
+        }
+        return filesCopied;
+    }
+
+    /**
+     * Returns a <tt>List</tt> of files in the given directory and all of
+     * its subdirectories.  Files are returned in depth-first order.
+     *
+     * @return the list of files, or an empty <tt>List</tt> if <tt>dir</tt>
+     * is empty, does not exist, or is not a directory.
+     */
+    public static List<File> listFilesRecursively(File dir) {
+        List<File> files = new ArrayList<>();
+        addFilesRecursively(dir, files);
+        return files;
+    }
+
+    private static void addFilesRecursively(File dir, List<File> files) {
+        File[] myFiles = dir.listFiles();
+        if (myFiles == null || myFiles.length == 0) {
+            return;
+        }
+        for (File file : myFiles) {
+            if (file.isDirectory()) {
+                addFilesRecursively(file, files);
+            } else {
+                files.add(file);
+            }
+        }
+    }
+
+    public static void ensureDirExists(File dir) throws IOException {
+        if (!mkdirs(dir))
+            throw new IOException("Unable to create directory " + dir.getPath());
+    }
+
+    public static void ensureDirExists(String directory) throws IOException {
+        File d = new File(directory);
+        ensureDirExists(d);
+    }
+
+    private static Comparator<File> byModifiedTime(boolean reverse) {
+        Comparator<File> comparator = Comparator.comparingLong(File::lastModified);
+        return reverse ? comparator.reversed() : comparator;
+    }
+
+    public static void sortFilesByModifiedTime(File[] files) {
+        sortFilesByModifiedTime(files, false);
+    }
+
+    public static void sortFilesByModifiedTime(File[] files, boolean reverse) {
+        Arrays.sort(files, byModifiedTime(reverse));
+    }
+
+    public static void sortFilesByModifiedTime(List<File> files) {
+        sortFilesByModifiedTime(files, false);
+    }
+
+    public static void sortFilesByModifiedTime(List<File> files, boolean reverse) {
+        files.sort(byModifiedTime(reverse));
+    }
+
+    public static void delete(File file) throws IOException {
+        if (file.delete() || !file.exists())
+            return;
+        throw new IOException("file deletion failed: " + file.getPath());
+    }
+
+    /**
+     * Deletes a directory hierarchy and all files under it.
+     *
+     * @param directory the directory
+     * @throws IOException if deletion fails for any file or directory in the hierarchy.
+     */
+    public static void deleteDir(File directory) throws IOException {
+        deleteDirContents(directory);
+        if (directory.exists() && !directory.delete()) {
+            throw new IOException("Cannot remove " + directory.getPath());
+        }
+    }
+
+    /**
+     * Deletes all files and directory hierarchies inside the given directory.
+     *
+     * @throws IOException if deletion fails for any file or directory in the hierarchy.
+     */
+    public static void deleteDirContents(File directory) throws IOException {
+        if (!directory.exists())
+            return;
+        File[] files = directory.listFiles();
+        if (files != null) {
+          for (File file : files) {
+            if (file.isDirectory()) {
+              deleteDir(file);
+            } else {
+              if (!file.delete()) {
+                throw new IOException("Cannot remove "
+                    + file.getPath());
+              }
+            }
+          }
+        }
+    }
+
+    /**
+     * File.mkdirs() method doesn't work when multiple threads are
+     * creating paths with a common parent directory simultaneously.
+     * Use this method instead.
+     * @return
+     */
+    public static boolean mkdirs(File path) {
+        if (path.exists()) {
+            return true;
+        }
+        try {
+            Files.createDirectories(path.toPath());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Returns the filename without path/scheme.  (substring trailing the
+     * last occurrence of '/', '\', or ':' delimiter; null returned if
+     * delimiter is the last character of input string)
+     * @param filename
+     * @return
+     */
+    public static String trimFilename(String filename) {
+        final char[] delimiter = { '/', '\\', ':' };
+
+        if (filename == null || filename.equals(""))
+            return null;
+      for (char c : delimiter) {
+        int index = filename.lastIndexOf(c);
+        if (index == filename.length() - 1)
+          return null;
+        if (index != -1)
+          filename = filename.substring(index + 1);
+      }
+        return filename;
+    }
+
+    /**
+     * Returns the extension portion of the given filename.
+     * <ul>
+     *   <li>If <code>filename</code> contains one or more dots, returns
+     *     all characters after the last dot.</li>
+     *   <li>If <code>filename</code> contains no dot, returns <code>filename</code>.</li>
+     *   <li>If <code>filename</code> is <code>null</code>, returns
+     *     <code>null</code>.</li>
+     *   <li>If <code>filename</code> ends with a dot, returns an
+     *     empty <code>String</code>.</li>
+     * </ul>
+     */
+    public static String getExtension(String filename) {
+        if (filename == null) {
+            return null;
+        }
+        int lastDot = filename.lastIndexOf(".");
+        if (lastDot == -1) {
+            return filename;
+        }
+        if (lastDot == filename.length() - 1) {
+            return "";
+        }
+        return filename.substring(lastDot + 1);
+    }
+
+    public static void rename(File src, File dst) throws IOException {
+        if (src.renameTo(dst))
+            return;
+        if (!src.exists())
+            throw new IOException("renaming source file " + src.getPath() + " doesn't exist");
+        if (dst.exists())
+            throw new IOException("renaming destination file " + dst.getPath() + " already exists");
+        throw new IOException("file renaming failed: src=\"" + src.getPath() + "\" dst=\"" + dst.getPath() + "\"");
+    }
+
+}

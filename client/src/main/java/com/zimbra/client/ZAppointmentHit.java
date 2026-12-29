@@ -1,0 +1,354 @@
+// SPDX-FileCopyrightText: 2022 Synacor, Inc.
+// SPDX-FileCopyrightText: 2022 Zextras <https://www.zextras.com>
+//
+// SPDX-License-Identifier: GPL-2.0-only
+
+package com.zimbra.client;
+
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zimbra.client.ZInvite.ZComponent;
+import com.zimbra.client.ZInvite.ZStatus;
+import com.zimbra.client.event.ZModifyAppointmentEvent;
+import com.zimbra.client.event.ZModifyEvent;
+import com.zimbra.common.calendar.Geo;
+import com.zimbra.common.service.ServiceException;
+import com.zimbra.common.soap.Element;
+import com.zimbra.common.soap.MailConstants;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.TimeZone;
+
+public class ZAppointmentHit implements ZSearchHit {
+
+  public static final String FBA_FREE = "F";
+  public static final String FBA_BUSY = "B";
+  public static final String FBA_TENTATIVE = "T";
+  public static final String FBA_UNAVAILABLE = "U";
+  public static final String FBA_NODATA = "N";
+
+  private String mId;
+  private String mFlags;
+  private String mTags;
+  private String mFreeBusyActual;
+  private String mTransparency;
+  private String mStatus;
+  private String mClass;
+  private String mPartStatus;
+  private boolean mIsAllDay;
+  private boolean mDraft;
+  private boolean mIsOtherAttendees;
+  private boolean mIsAlarm;
+  private boolean mIsRecurring;
+  private String mName;
+  private String mLocation;
+  private List<String> mCategories;
+  private Geo mGeo;
+  private String mInviteId;
+  private String mSeriesInviteId;
+  private String mSeriesComponentNumber;
+  private String mInviteComponentNumber;
+  private boolean mIsOrganizer;
+  private String mPriority;
+  private String mPercentComplete;
+  private long mDueDate;
+  private long mDuration;
+  private String mFragment;
+  private String mSortField;
+  private long mSize;
+  private String mConvId;
+  private long mHitDate;
+  private boolean mInstanceExpanded;
+
+  private long mStartTime;
+  private long mEndTime;
+  private long mTimeZoneOffset;
+  private boolean mIsException;
+  private String mRecurrenceIdZ; // RECURRENCE-ID in "Z" (UTC) timezone
+
+  private String mFolderId;
+  private String mUid;
+  private long mModifiedSeq;
+  private long mModifiedDate;
+  private long mSavedSeq;
+
+  private boolean mIsFromFreeBusy;
+
+  ZAppointmentHit() {}
+
+  static void addInstances(Element e, List<ZSearchHit> appts, TimeZone timeZone)
+      throws ServiceException {
+    String id = e.getAttribute(MailConstants.A_ID);
+    String freeBusyActual = e.getAttribute(MailConstants.A_APPT_FREEBUSY_ACTUAL, null);
+    String transparency = e.getAttribute(MailConstants.A_APPT_TRANSPARENCY, null);
+    String status = e.getAttribute(MailConstants.A_CAL_STATUS, null);
+    String classProp = e.getAttribute(MailConstants.A_CAL_CLASS, null);
+    String pstatus = e.getAttribute(MailConstants.A_CAL_PARTSTAT, null);
+    boolean isAllDay = e.getAttributeBool(MailConstants.A_CAL_ALLDAY, false);
+    boolean isDraft = e.getAttributeBool(MailConstants.A_CAL_DRAFT, false);
+    boolean otherAtt = e.getAttributeBool(MailConstants.A_CAL_OTHER_ATTENDEES, false);
+    boolean isAlarm = e.getAttributeBool(MailConstants.A_CAL_ALARM, false);
+    boolean isRecurring = e.getAttributeBool(MailConstants.A_CAL_RECUR, false);
+    String flags = e.getAttribute(MailConstants.A_FLAGS, null);
+    String tags = e.getAttribute(MailConstants.A_TAGS, null);
+    String name = e.getAttribute(MailConstants.A_NAME, null);
+    String location = e.getAttribute(MailConstants.A_CAL_LOCATION, null);
+
+    List<String> categories = null;
+    Iterator<Element> catIter = e.elementIterator(MailConstants.E_CAL_CATEGORY);
+    if (catIter.hasNext()) {
+      categories = new ArrayList<>();
+      for (; catIter.hasNext(); ) {
+        String cat = catIter.next().getTextTrim();
+        categories.add(cat);
+      }
+    }
+    Geo geo = null;
+    Element geoElem = e.getOptionalElement(MailConstants.E_CAL_GEO);
+    if (geoElem != null) geo = Geo.parse(geoElem);
+
+    String inviteId = e.getAttribute(MailConstants.A_CAL_INV_ID, null);
+    String inviteCompNumber = e.getAttribute(MailConstants.A_CAL_COMPONENT_NUM, null);
+    boolean isOrganizer = e.getAttributeBool(MailConstants.A_CAL_ISORG, false);
+    String priority = e.getAttribute(MailConstants.A_CAL_PRIORITY, null);
+
+    long duration = e.getAttributeLong(MailConstants.A_CAL_NEW_DURATION, 0);
+    long hitDate = e.getAttributeLong(MailConstants.A_DATE, 0);
+
+    String sortField = e.getAttribute(MailConstants.A_SORT_FIELD, null);
+    long size = (int) e.getAttributeLong(MailConstants.A_SIZE, 0);
+    String convId = e.getAttribute(MailConstants.A_CONV_ID, null);
+    String folderId = e.getAttribute(MailConstants.A_FOLDER, null);
+
+    String fragment = e.getAttribute(MailConstants.E_FRAG, null);
+    String uid = e.getAttribute(MailConstants.A_UID, null);
+    long ms = e.getAttributeLong(MailConstants.A_MODIFIED_SEQUENCE, 0);
+    long md = e.getAttributeLong(MailConstants.A_DATE, 0);
+    long ss = e.getAttributeLong(MailConstants.A_REVISION, 0);
+
+    List<Element> instances = e.listElements(MailConstants.E_INSTANCE);
+    // if empty, add self as only instance
+    boolean noInstances = instances.isEmpty();
+    if (noInstances) {
+      instances = new ArrayList<>();
+      instances.add(e);
+    }
+
+    for (Element inst : instances) {
+      ZAppointmentHit appt = new ZAppointmentHit();
+      appt.mTimeZoneOffset = e.getAttributeLong(MailConstants.A_CAL_TZ_OFFSET, 0);
+      appt.mInstanceExpanded = !noInstances;
+      appt.mFolderId = folderId;
+      appt.mId = id;
+      appt.mSize = size;
+      appt.mSortField = sortField;
+      appt.mConvId = convId;
+      appt.mHitDate = hitDate;
+
+      appt.mDraft = inst.getAttributeBool(MailConstants.A_CAL_DRAFT, isDraft);
+
+      appt.mIsAllDay = inst.getAttributeBool(MailConstants.A_CAL_ALLDAY, isAllDay);
+      appt.mTimeZoneOffset =
+          inst.getAttributeLong(MailConstants.A_CAL_TZ_OFFSET, appt.mTimeZoneOffset);
+      appt.mStartTime = inst.getAttributeLong(MailConstants.A_CAL_START_TIME, 0);
+
+      if (appt.mIsAllDay) {
+        appt.mStartTime += appt.mTimeZoneOffset - timeZone.getOffset(appt.mStartTime);
+      }
+
+      appt.mIsException = inst.getAttributeBool(MailConstants.A_CAL_IS_EXCEPTION, false);
+      appt.mRecurrenceIdZ = inst.getAttribute(MailConstants.A_CAL_RECURRENCE_ID_Z, null);
+
+      appt.mFreeBusyActual =
+          inst.getAttribute(MailConstants.A_APPT_FREEBUSY_ACTUAL, freeBusyActual);
+      appt.mTransparency = inst.getAttribute(MailConstants.A_APPT_TRANSPARENCY, transparency);
+      appt.mStatus = inst.getAttribute(MailConstants.A_CAL_STATUS, status);
+      appt.mClass = inst.getAttribute(MailConstants.A_CAL_CLASS, classProp);
+      appt.mPartStatus = inst.getAttribute(MailConstants.A_CAL_PARTSTAT, pstatus);
+
+      appt.mIsOtherAttendees = inst.getAttributeBool(MailConstants.A_CAL_OTHER_ATTENDEES, otherAtt);
+      appt.mIsAlarm = inst.getAttributeBool(MailConstants.A_CAL_ALARM, isAlarm);
+      appt.mIsRecurring = inst.getAttributeBool(MailConstants.A_CAL_RECUR, isRecurring);
+
+      appt.mFlags = inst.getAttribute(MailConstants.A_FLAGS, flags);
+      appt.mTags = inst.getAttribute(MailConstants.A_TAGS, tags);
+      appt.mName = inst.getAttribute(MailConstants.A_NAME, name);
+      appt.mLocation = inst.getAttribute(MailConstants.A_CAL_LOCATION, location);
+
+      List<String> instCategories = null;
+      Iterator<Element> instCatIter = inst.elementIterator(MailConstants.E_CAL_CATEGORY);
+      if (instCatIter.hasNext()) {
+        instCategories = new ArrayList<>();
+        for (; instCatIter.hasNext(); ) {
+          String cat = instCatIter.next().getTextTrim();
+          instCategories.add(cat);
+        }
+        appt.mCategories = instCategories;
+      } else {
+        appt.mCategories = categories;
+      }
+      Element instGeoElem = inst.getOptionalElement(MailConstants.E_CAL_GEO);
+      if (instGeoElem != null) appt.mGeo = Geo.parse(instGeoElem);
+      else appt.mGeo = geo;
+
+      appt.mInviteId = inst.getAttribute(MailConstants.A_CAL_INV_ID, inviteId);
+      appt.mSeriesInviteId = inviteId;
+
+      appt.mInviteComponentNumber =
+          inst.getAttribute(MailConstants.A_CAL_COMPONENT_NUM, inviteCompNumber);
+      appt.mSeriesComponentNumber = inviteCompNumber;
+
+      appt.mIsOrganizer = inst.getAttributeBool(MailConstants.A_CAL_ISORG, isOrganizer);
+      appt.mPriority = inst.getAttribute(MailConstants.A_CAL_PRIORITY, priority);
+      appt.mDuration = inst.getAttributeLong(MailConstants.A_CAL_NEW_DURATION, duration);
+
+      appt.mEndTime = appt.mStartTime + appt.mDuration;
+      appt.mFragment = inst.getAttribute(MailConstants.E_FRAG, fragment);
+      appt.mUid = inst.getAttribute(MailConstants.A_UID, uid);
+      appt.mModifiedSeq = inst.getAttributeLong(MailConstants.A_MODIFIED_SEQUENCE, ms);
+      appt.mModifiedDate = inst.getAttributeLong(MailConstants.A_DATE, md);
+      appt.mSavedSeq = inst.getAttributeLong(MailConstants.A_REVISION, ss);
+      appts.add(appt);
+    }
+  }
+
+  private String getStr(String value, String def) {
+    return value == null ? def : value;
+  }
+
+  @Override
+  public void modifyNotification(ZModifyEvent event) throws ServiceException {
+    if (event instanceof ZModifyAppointmentEvent) {
+
+      ZModifyAppointmentEvent mevent = (ZModifyAppointmentEvent) event;
+      ZAppointment appt = (ZAppointment) mevent.getItem();
+      mFlags = getStr(appt.getFlags(), mFlags);
+      mTags = getStr(appt.getTagIds(), mTags);
+      mFolderId = getStr(appt.getFolderId(), mFolderId);
+
+      List<ZInvite> invites = appt.getInvites();
+      if (invites.size() > 0) {
+        ZInvite inv = invites.get(0);
+        ZComponent comp = inv.getComponent();
+        if (comp != null) {
+          // just do task-related ones for now, as appts are handled differently
+          ZStatus stat = comp.getStatus();
+          if (stat != null) mStatus = stat.name();
+          mPercentComplete = getStr(comp.getPercentCompleted(), mPercentComplete);
+          mPriority = getStr(comp.getPriority(), mPriority);
+          mName = getStr(comp.getName(), mName);
+          mLocation = getStr(comp.getLocation(), mLocation);
+          if (comp.getCategories() != null) mCategories = comp.getCategories();
+          if (comp.getGeo() != null) mGeo = comp.getGeo();
+        }
+      }
+    }
+  }
+
+  @Override
+  public String getId() {
+    return mId;
+  }
+
+  @Override
+  public String getSortField() {
+    return mSortField;
+  }
+
+  public String getFolderId() {
+    return mFolderId;
+  }
+
+  public long getHitDate() {
+    return mHitDate;
+  }
+
+  /**
+   * @return returns true if this appt was expanded and has instance data (start time, etc), or not
+   *     (such as an appointment returned from calling SearchRequest without specifying
+   *     calExpandInstStart/calExpandInstEnd).
+   */
+  public boolean getInstanceExpanded() {
+    return mInstanceExpanded;
+  }
+
+  @Override
+  public ObjectNode toObjectNode() {
+    ObjectNode jo = JsonNodeFactory.instance.objectNode();
+    if (mId != null) jo.put("id", mId);
+    if (mFolderId != null) jo.put("folderId", mFolderId);
+    if (mTags != null) jo.put("tags", mTags);
+    if (mFlags != null) jo.put("flags", mFlags);
+    if (mName != null) jo.put("name", mName);
+    if (mLocation != null) jo.put("location", mLocation);
+    ZObjectNode.putList(jo, "categories", mCategories);
+    if (mGeo != null) jo.put("geo", mGeo.toString());
+    if (mInviteId != null) jo.put("inviteId", mInviteId);
+    if (mInviteComponentNumber != null) jo.put("inviteComponentNumber", mInviteComponentNumber);
+    if (mFreeBusyActual != null) jo.put("freeBusyActual", mFreeBusyActual);
+    if (mTransparency != null) jo.put("transparency", mTransparency);
+    if (mStatus != null) jo.put("status", mStatus);
+    if (mClass != null) jo.put("class", mClass);
+    if (mPartStatus != null) jo.put("participantStatus", mPartStatus);
+    jo.put("allDay", mIsAllDay);
+    jo.put("draft", mDraft);
+    jo.put("otherAttendees", mIsOtherAttendees);
+    jo.put("alarm", mIsAlarm);
+    jo.put("recurring", mIsRecurring);
+    jo.put("isOrganizer", mIsOrganizer);
+    if (mPriority != null) jo.put("priority", mPriority);
+    if (mPercentComplete != null) jo.put("percentComplete", mPercentComplete);
+    jo.put("duration", mDuration);
+    jo.put("startTime", mStartTime);
+    jo.put("timeZoneOffset", mTimeZoneOffset);
+    jo.put("exception", mIsException);
+    if (mRecurrenceIdZ != null) jo.put("recurrenceId", mRecurrenceIdZ);
+    if (mFragment != null) jo.put("fragment", mFragment);
+    if (mSortField != null) jo.put("sortField", mSortField);
+    if (mConvId != null) jo.put("conversationId", mConvId);
+    jo.put("size", mSize);
+    jo.put("hitDate", mHitDate);
+    return jo;
+  }
+
+  @Override
+  public String toString() {
+    return String.format("[ZAppointmentHit %s]", mId);
+  }
+
+  public boolean isAllDay() {
+    return mIsAllDay;
+  }
+
+  public String getName() {
+    return mName;
+  }
+
+  public long getDuration() {
+    return mDuration;
+  }
+
+  public long getStartTime() {
+    return mStartTime;
+  }
+
+  public boolean isInRange(long start, long end) {
+    return mStartTime < end && mEndTime > start;
+  }
+
+  /** sort two appt summaries by all day, start time, duration, folder id. */
+  public static class SortByTimeDurationFolder implements Comparator<ZAppointmentHit> {
+    @Override
+    public int compare(ZAppointmentHit a, ZAppointmentHit b) {
+      if (!a.isAllDay() && b.isAllDay()) return 1;
+      if (a.isAllDay() && !b.isAllDay()) return -1;
+      if (a.getStartTime() > b.getStartTime()) return 1;
+      if (a.getStartTime() < b.getStartTime()) return -1;
+      if (a.getDuration() < b.getDuration()) return 1;
+      if (a.getDuration() > b.getDuration()) return -1;
+      return a.getFolderId().compareTo(b.getFolderId());
+    }
+  }
+}

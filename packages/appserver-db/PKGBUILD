@@ -1,0 +1,62 @@
+pkgname="carbonio-appserver-db"
+pkgver="4.42.3"
+pkgrel="1"
+pkgdesc="Carbonio Appserver DB Files"
+arch=('any')
+maintainer="Zextras <packages@zextras.com>"
+copyright=(
+  "2022-2024, Zextras <https://www.zextras.com>"
+  "2022, Synacor, Inc."
+)
+license=(
+  "GPL-2.0-only"
+)
+url="https://github.com/zextras"
+section="mail"
+priority="optional"
+conflicts=('carbonio-common-appserver-db')
+replaces=('carbonio-common-appserver-db')
+
+_package() {
+  cd "${repodir}"
+
+  install -D "store/db/versions-init.sql" \
+    "${pkgdir}/opt/zextras/db/versions-init.sql"
+  install -D "store/db/db.sql" \
+    "${pkgdir}/opt/zextras/db/db.sql"
+  install -D "store/db/create_database.sql" \
+    "${pkgdir}/opt/zextras/db/create_database.sql"
+
+  mkdir -p "${pkgdir}/opt/zextras/libexec/scripts/migrations"
+  cp -a store/db/migration/* \
+    "${pkgdir}/opt/zextras/libexec/scripts/migrations"
+}
+
+_package_systemd() {
+  # systemd unit
+  install -Dm644 packages/appserver-db/${pkgname}.service \
+    "${pkgdir}/usr/lib/systemd/system/${pkgname}.service"
+}
+
+package() {
+  _package
+  _package_systemd
+}
+
+package__rocky_8() {
+  _package
+}
+
+package__rocky_9() {
+  _package
+  _package_systemd
+}
+
+package__ubuntu_jammy() {
+  _package
+}
+
+package__ubuntu_noble() {
+  _package
+  _package_systemd
+}

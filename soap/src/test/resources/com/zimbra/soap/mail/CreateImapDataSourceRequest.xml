@@ -1,0 +1,3 @@
+<CreateDataSourceRequest xmlns="urn:zimbraMail">
+      <imap name="blablah2@yahoo.com" host="imap.yahoo.com" l="2" isEnabled="1"/>
+    </CreateDataSourceRequest>

@@ -1,0 +1,5 @@
+This file is intended to describe the REST API used by ZCS admin console
+
+1) /adminres - com.zimbra.webClient.servlet.AdminServlet
+   Usage: Get the CSR file from the server.    
+  
